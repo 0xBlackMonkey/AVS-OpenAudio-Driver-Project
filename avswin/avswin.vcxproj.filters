@@ -24,6 +24,15 @@
     <ClCompile Include="avs_boot.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="avs_hdaload.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="avs_platform.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="avs_board.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="avs_cldma.c">
       <Filter>Source Files</Filter>
     </ClCompile>

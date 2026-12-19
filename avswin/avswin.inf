@@ -30,7 +30,9 @@ AVS_CopyFiles = 12 ; %windir%\System32\drivers
 
 [AVS.NT$ARCH$]
 ; Child device created by sklhdaudbus.sys for the DSP function
-%DeviceName% = AVS_Device, CSAUDIO\ADSP&CTLR_VEN_8086&CTLR_DEV_9D71
+%DeviceName% = AVS_Device, CSAUDIO\ADSP&CTLR_VEN_8086&CTLR_DEV_9D70 ; Skylake-LP
+%DeviceName% = AVS_Device, CSAUDIO\ADSP&CTLR_VEN_8086&CTLR_DEV_9D71 ; Kaby Lake-LP
+%DeviceName% = AVS_Device, CSAUDIO\ADSP&CTLR_VEN_8086&CTLR_DEV_5A98 ; Apollo Lake
 
 ;======================================================================
 [AVS_Device.NT]

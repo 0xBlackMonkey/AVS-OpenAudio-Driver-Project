@@ -1,24 +1,26 @@
 # AVS OpenAudio Driver Project (avswin)
 
-An open-source Windows 10/11 audio driver for the Intel **Skylake / Kaby Lake audio DSP** ("AVS", cAVS 1.5) on Chromebooks that run Windows.
+An open-source Windows 10/11 audio driver for the Intel **Skylake / Kaby Lake / Apollo Lake audio DSP** ("AVS", cAVS 1.5) on Chromebooks that run Windows.
 
 The DSP side is a port of the Linux `sound/soc/intel/avs` driver. It loads the same DSP base firmware and the same ALSA topology files as Linux. On top of that, a PortCls/WaveRT miniport exposes normal Windows audio endpoints.
 
-It is meant as a **base for other AVS machines**. Board specifics live in a text file (`avswin.cfg`), not in the code, so for many boards porting is configuration only. See [Porting](#porting-to-another-avs-board).
+The driver works out the board by itself: like Linux' `board_selection.c`, it matches the codec ACPI IDs against a table per platform, and picks the SSP and topology for each codec. Boards wired differently can switch to detection from the firmware's NHLT table, or have the values set by hand (see [Board detection](#board-detection)).
+
+Gemini Lake and newer Chromebooks are not supported: their DSP accepts only SOF firmware.
 
 > Not affiliated with or supported by Intel, Google or CoolStar. Experimental: no warranty (GPL-2.0).
 
 ## Status
 
-Developed and tested on the **Asus Chromebook Flip C434** (*shyvana*, Kaby Lake, PCI `8086:9D71`), Windows 10 and 11:
+Tested on Windows 10 and 11:
 
-| | Hardware | Status |
+| | Asus Chromebook Flip C434 (*shyvana*) | Asus Chromebook C523N (*babytiger*) |
 |---|---|---|
-| Speakers | MAX98927 amp on SSP0 | working |
-| Headphones | DA7219 codec on SSP1 | working, jack detection with auto-switching |
-| Headset microphone | DA7219 on SSP1 | working, appears when a headset is plugged in |
-| Built-in microphones | PCH DMIC | working |
-| Sleep/resume, device disable/enable | | working |
+| Platform | Kaby Lake, PCI `8086:9D71` | Apollo Lake, PCI `8086:5A98` |
+| Speakers | MAX98927 on SSP0: working | MAX98357A on SSP5: working |
+| Headphones, headset mic | DA7219 on SSP1: working, jack detection with auto-switching | DA7219 on SSP1: working, same |
+| Built-in microphones | PCH DMIC: working | PCH DMIC: working |
+| Sleep/resume, device disable/enable | working | working |
 
 ## How it fits together
 
@@ -26,17 +28,18 @@ Developed and tested on the **Asus Chromebook Flip C434** (*shyvana*, Kaby Lake,
  Windows audio engine
         |  WaveRT (Wave<n> + Topo<n> filters per endpoint)
  avswin.sys  ── PortCls miniports (adapter.cpp, minwavert.cpp, mintopo.cpp)
-        |       C driver: DSP boot (CLDMA), IPC, HDA host DMA streams, jack
+        |       C driver: DSP boot (SKL/KBL: CLDMA; APL: ROM + HDA host stream),
+        |       IPC, board detection, HDA host DMA streams, jack
         |       port/: Linux avs core (topology parser, paths, messages)
         |  GUID_ADSP_BUS_INTERFACE
- sklhdaudbus.sys (CoolStar)  ── child PDO CSAUDIO\ADSP&CTLR_VEN_8086&CTLR_DEV_9D71
+ sklhdaudbus.sys (CoolStar)  ── child PDO CSAUDIO\ADSP&CTLR_VEN_8086&CTLR_DEV_xxxx
         |
- Intel HDA controller + audio DSP ── SSP0: MAX98927 (opengmaxcodec.sys, I2C)
-                                     SSP1: DA7219   (da7219.sys, I2C + jack HID)
+ Intel HDA controller + audio DSP ── SSP<n>: speaker amp   (e.g. opengmaxcodec.sys, max98357a.sys)
+                                     SSP<n>: headset codec (e.g. da7219.sys, I2C + jack HID)
                                      DMIC
 ```
 
-avswin talks only to the DSP. The codec chips are configured over I2C by CoolStar's codec drivers:
+avswin talks only to the DSP. The codec chips are configured by CoolStar's codec drivers:
 
 - avswin tells the codec drivers when an endpoint starts or stops, through the CSAudio callback;
 - it reads the headphone jack state from da7219.sys's HID collection.
@@ -47,7 +50,7 @@ avswin talks only to the DSP. The codec chips are configured over I2C by CoolSta
 avswin.sln               Visual Studio solution: the driver + the settings utility
 avswin/                  the driver project: avswin.vcxproj, sources, avswin.inf
   port/                  ported Linux avs core (GPL-2.0)
-avswin.cfg               example configuration (Asus C434)
+avswin.cfg               default configuration
 tools/avs-settings/      AVS Audio Settings: GUI for avswin.cfg (plain Win32 C)
 tools/avs_diag.ps1       shows which audio interfaces/endpoints Windows created
 third_party/             the same opengmaxcodec change as a patch file
@@ -84,13 +87,13 @@ You need four things.
    ```
 2. **CoolStar's drivers** for the bus and the codecs:
    - [sklhdaudbus](https://github.com/coolstar/sklhdaudbus): HD Audio bus, creates the ADSP device avswin attaches to;
-   - on the C434, [opengmaxcodec](https://github.com/coolstar/opengmaxcodec) (MAX98927) and [da7219](https://github.com/coolstar/da7219).
+   - the codec drivers your board needs, e.g. [opengmaxcodec](https://github.com/coolstar/opengmaxcodec) (MAX98927), [max98357a](https://github.com/coolstar/max98357a) (MAX98357A) and [da7219](https://github.com/coolstar/da7219).
 
    Builds from their GitHub sources work, and so do CoolStar's signed builds. Do **not** install CoolStar's `csaudiosof4skl.sys`: it drives the same DSP device as avswin.
 3. **Data files** in `C:\Windows\System32\drivers\avs\`:
-   - `dsp_basefw.bin`: the AVS base firmware for your platform, from linux-firmware `intel/avs/<platform>/` (SKL/KBL: `intel/avs/skl/`);
-   - the topology files your board uses, from linux-firmware `intel/avs/`, decompressed if they are `.zst`. On the C434 these are `max98927-tplg.bin`, `da7219-tplg.bin` and `dmic-tplg.bin`;
-   - `avswin.cfg`, adapted to your board (see below).
+   - the AVS base firmware, from linux-firmware: `intel/avs/skl/dsp_basefw.bin` goes to `avs\skl\` (Skylake and Kaby Lake), `intel/avs/apl/dsp_basefw.bin` to `avs\apl\` (Apollo Lake);
+   - the topology files, from linux-firmware `intel/avs/`, decompressed if they are `.zst`, all together in `avs\` itself. The driver loads the ones its board needs: `max98927-tplg.bin`, `da7219-tplg.bin` and `dmic-tplg.bin` on the C434; `max98357a-tplg.bin`, `da7219-tplg.bin` and `dmic-tplg.bin` on the C523N;
+   - `avswin.cfg` from this repository.
 
    Firmware and topologies are not in this repository. Their licenses are listed in linux-firmware's `WHENCE`: Intel's `LICENCE.adsp_sst` for the firmware and Apache-2.0 for the topologies. Ship those license files along if you redistribute them.
 4. **The driver:**
@@ -128,7 +131,7 @@ On the C434, `SpeakerGain=6`, `DigitalVolume=0x40` and `DspVolumePercent=200` gi
 
 ## Configuration: `avswin.cfg`
 
-The driver reads `C:\Windows\System32\drivers\avs\avswin.cfg` (falling back to `C:\Windows\avswin.cfg`) once, at device start. After editing it, disable and enable the device in Device Manager, or restart.
+The driver reads `C:\Windows\System32\drivers\avs\avswin.cfg` once, at device start. After editing it, disable and enable the device in Device Manager, or restart. The settings utility does that itself.
 
 Format:
 
@@ -140,38 +143,45 @@ Format:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `Tplg<n>` | — | Topology file name, n = 0..3, loaded from the `avs` folder. |
-| `Tplg<n>SspMask` | 0 | SSP ports the topology drives (bit per SSP), as in Linux `board_selection.c`. 0 for DMIC. |
-| `Endpoint<n>Fe` | — | FE path template feeding Windows endpoint n (0..3), e.g. `ssp0p_fe`, `DMIC FE`. |
-| `Endpoint<n>Type` | — | `speaker`, `headphones`, `mic` (built-in), or `headsetmic`. |
-| `Endpoint<n>CsAudioType` | per type | CSAudio endpoint type sent to codec drivers on start/stop: speaker 1, headphones 2; mics send nothing. |
-| `PlaybackFe` | — | Legacy: one speaker endpoint on this FE when no `Endpoint` keys exist. |
-| `JackDetect` | 1 | Read the jack state from the codec driver's HID collection (0 = headphones always shown). |
+| `SoundParamDetect` | (Table) | Where the board comes from: absent = Linux table, `Nhlt`, or `Custom`. See [Board detection](#board-detection). |
+| `SpeakerCodec`, `SpeakerSsp`, `SpeakerTplg`, `SpeakerBits` | — | Custom mode: speaker amp ACPI ID, SSP, topology file, format bits (empty = topology's first variant). |
+| `HeadsetCodec`, `HeadsetSsp`, `HeadsetTplg`, `HeadsetBits` | — | Custom mode: the same for the headset codec. |
+| `DmicEnable`, `DmicBits`, `DmicChannels` | NHLT | Custom mode: built-in microphones and their format. |
+| `DspVolumePercent` | 100 | Fixed DSP gain, % of the topology's "DSP Volume" range, 0..200. Only topologies with that control have it (max98927, max98373, ssm4567). The Windows slider works in software on top of it. |
+| `MicVolumePercent` | 100 | Fixed DMIC gain, % of the "DMIC Volume" range. |
+| `JackDetect` | 1 with DA7219, else 0 | Read the jack state from the codec driver's HID collection (0 = headphones always shown). |
 | `JackHidMatch` | — | `\|`-separated IDs the HID interface name must contain (e.g. `DLGS7219\|VID_2DCF&PID_7219`). |
 | `JackHidCollection` | — | Top-level collection in the interface name (e.g. `COL02`). |
-| `DspVolumePercent` | 50 | Fixed DSP gain, % of the topology's "DSP Volume" range, 0..200. The Windows slider works in software on top of it. |
-| `MicVolumePercent` | 100 | Fixed DMIC gain, % of the "DMIC Volume" range. |
 | `HostStreamFrags` | 2 | BDL entries per cyclic DMA buffer. |
-| `HdaLinkPowerUp` | 1 | Power up the HDA multi-link per SSP before creating paths. |
-| `BootBeepMs` | 0 | Diagnostics: 440 Hz tone through the full stream path right after boot. |
-| `BootBeepEndpoint` | 0 | Endpoint used for the boot beep. |
-| `TestToneAmplitude` | 3000 | Amplitude of the boot beep (0..32767). |
 | `DebugStreams` | 0 | Dump host-stream registers on every start. |
 | `IpcDumpPayloads` | 0 | Hex-dump every IPC message (noisy). |
-| `CSAudioEndpoint*` | 0/1/2… | CSAudio enum values, from CoolStar's `opengmaxcodec.h`. |
+
+### Board detection
+
+| Mode | Where the values come from |
+|---|---|
+| Table (default) | Linux' i2s machine table for the controller (SKL-LP `9D70`, KBL-LP `9D71`, APL `5A98`), matched against the codec ACPI IDs Windows has enumerated. DMIC when NHLT lists a PDM endpoint, as in Linux. |
+| `Nhlt` | SSP roles from NHLT: an SSP with render + 2-channel capture is the headset codec, a render SSP (with or without feedback) the amplifier. Codec names from ACPI. DMIC format from NHLT. |
+| `Custom` | The `Speaker*`, `Headset*`, `Dmic*` keys. avs-settings writes them in a block marked "Custom Parameters". |
+
+Endpoints follow from the SSPs: speakers `ssp<n>p_fe`, headphones `ssp<n>p_fe`, headset mic `ssp<n>c_fe`, built-in mics `DMIC FE`. What the driver picked is logged (`AVS: board (...)`) and written to the device's `Device Parameters`, where avs-settings shows it.
+
+Known codecs: MAX98927, MAX98373, SSM4567, MAX98357A (amplifiers); DA7219, NAU8825, RT5663, ES8336, RT286/RT298 (headset codecs).
 
 ## Settings utility (`avs-settings.exe`)
 
 A single window for the everyday keys of `avswin.cfg`. It needs administrator rights and asks for them itself.
 
-- **Speakers**: DSP gain, plus the MAX98927 gain, volume and current limit. The amplifier settings take effect only with [opengmaxcodec-mod](https://github.com/0xBlackMonkey/opengmaxcodec-mod); the stock driver ignores them.
+- **Speakers** (collapsible): DSP gain, plus the MAX98927 gain, volume and current limit.
+  - DSP gain is greyed out when the speaker topology has no DSP volume module (max98357a).
+  - The amplifier settings work only with [opengmaxcodec-mod](https://github.com/0xBlackMonkey/opengmaxcodec-mod); without it they are greyed out.
 - **Microphones**: built-in mic gain.
 - **Headphones**: jack detection.
-- **Diagnostics**: boot beep and dump switches.
+- **Debug**: board detection mode (Table / NHLT / Custom), the detected codecs, SSPs, topologies and formats, **Edit** for setting them by hand, and the dump switches.
 
 The buttons:
 
-- **Apply** rewrites only the lines of these keys in `avswin.cfg`, keeping comments and all other keys. It copies the `Amp*` keys (`AmpSpeakerGain`, `AmpDigitalVolume`, `AmpBoostCurrentLimit`) into each amplifier's `Device Parameters`, then restarts what changed: the amplifiers first, then the AVS device.
+- **Apply** rewrites only the lines of these keys in `avswin.cfg`, keeping comments and all other keys. It copies the `Amp*` keys (`AmpSpeakerGain`, `AmpDigitalVolume`, `AmpBoostCurrentLimit`) into each MAX98927's `Device Parameters`, then restarts what changed: the amplifiers first, then the AVS device, which detects the board again.
 - **Defaults** fills the form from `avswin.cfg.default` when that file sits next to `avswin.cfg`, otherwise from built-in values. Apply saves it.
 - **Edit file...** opens `avswin.cfg` in Notepad for everything else.
 
@@ -179,30 +189,25 @@ The interface language is English or Russian. It follows the Windows UI language
 
 ## Diagnostics
 
-- **Kernel log**: run [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview) as Administrator and enable *Capture Kernel* and *Enable Verbose Kernel Output*. Lines start with `AVS:` (driver; jack lines are `AVS: jack -- ...`) or `AVS-core:` (ported Linux core).
-- **`BootBeepMs=1500`** plays a tone through the exact path Windows playback uses (host DMA → FE → BE → SSP). It isolates the DSP side from the Windows audio stack. When DMA runs, the log shows `VERDICT: LPIB MOVING`.
-- **Unknown FE name**: when an `Endpoint<n>Fe` is not found, the log lists every path template the loaded topologies offer.
+- **Kernel log**: run [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview) as Administrator and enable *Capture Kernel* and *Enable Verbose Kernel Output*. Lines start with `AVS:` (driver; jack lines are `AVS: jack -- ...`, board detection `AVS: board ...`) or `AVS-core:` (ported Linux core).
+- **Unknown FE name or format**: when an FE is not found, the log lists every path template the loaded topologies offer; when a format is not available, it lists the template's variants.
 - **`tools\avs_diag.ps1`** (run as Administrator) writes `avs_diag.txt`, listing which KS interfaces and MMDevice endpoints Windows created.
 
 ## Porting to another AVS board
 
-1. **Firmware**: the `dsp_basefw.bin` Linux loads for your platform (`dmesg | grep -i avs` shows the paths).
-2. **Topologies**: the `*-tplg.bin` files Linux loads for your machine (`dmesg`, or `sound/soc/intel/avs/board_selection.c`), and the SSP each one is bound to (`Tplg<n>SspMask`).
-3. **Endpoints**: map Windows endpoints to FE path templates with `Endpoint<n>Fe/Type`.
-   - Topologies name them with the SSP number filled in from the mask: `ssp%dp_fe` with mask 0x2 becomes `ssp1p_fe`.
-   - Put a wrong name once and the log lists the available ones.
-4. **Codec drivers**: whatever drives your codecs on Windows (CoolStar has several).
-   - Check whether they react to CSAudio start/stop (`Endpoint<n>CsAudioType`).
-   - Check how they report the jack: `JackHidMatch/JackHidCollection`; HID input report ID 2 = `{0x02, 0x01, jack bits}`, as in da7219.sys.
-5. **PCI ID**: add your `CSAUDIO\ADSP&CTLR_VEN_8086&CTLR_DEV_xxxx` to `avswin.inf`.
-6. Bring it up with `BootBeepMs` first, then the Windows endpoints.
+On SKL, KBL and APL Chromebooks with known codecs, the default (Table) mode should already be right. Otherwise:
 
-Only SKL/KBL (cAVS 1.5, CLDMA firmware load) is implemented. Apollo Lake / Gemini Lake use the APL boot flow (code-loader DMA via a host stream, different IPC registers) and would need work in `avs_dsp_boot.c` / `avs_ipc.c`.
+1. **Board**: try `Nhlt` in avs-settings → Debug. If that is wrong too, use **Edit** and set codec, SSP and topology by hand. What Linux uses is in `dmesg | grep -i avs` and `sound/soc/intel/avs/board_selection.c`.
+2. **Topologies**: put the `*-tplg.bin` files Linux loads for your machine into the `avs` folder.
+3. **Codec drivers**: whatever drives your codecs on Windows (CoolStar has several).
+   - Amplifier drivers should react to CSAudio start/stop (endpoint type Speaker).
+   - Jack detection is read from a HID collection: `JackHidMatch/JackHidCollection`; HID input report ID 2 = `{0x02, 0x01, jack bits}`, as in da7219.sys.
+4. **A codec the table doesn't know**: add it to `AvsCodecs` (and the platform table) in `avs_board.c`, or use Custom.
 
 ## Known limitations
 
-- Each endpoint has one format: the first variant of its FE template (48 kHz, 16-bit, stereo on the C434).
-- No hardware volume or mute nodes: Windows applies endpoint volume in software, and the DSP gain is fixed by `avswin.cfg`.
+- Each endpoint has one format, chosen when the device starts: the first variant of its FE template, or the one set with `*Bits` / `DmicChannels`.
+- No hardware volume or mute nodes: Windows applies endpoint volume in software, and the DSP gain is fixed by `avswin.cfg`. Topologies without a DSP volume module (max98357a, da7219) have no DSP gain at all.
 - Volume keys are handled by the keyboard/input driver, not by this driver.
 - Test-signed only. A release-signed build needs Microsoft attestation signing (Partner Center account + EV certificate).
 

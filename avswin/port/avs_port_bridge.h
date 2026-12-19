@@ -66,11 +66,21 @@ int avs_core_find_playback(struct avs_core *core, const char *fe_name,
 			   char *name_out, unsigned int name_len,
 			   struct avs_core_fmt *fe_fmt);
 
-/* 0..100 % of each "Volume" control's topology maximum. Applies to paths
- * created afterwards. Returns number of controls updated. */
+/* @percent (0..200) of the topology maximum of every control whose name
+ * contains @name_part ("DSP Volume", "DMIC Volume"). Applies to paths
+ * created afterwards. Returns the number of controls updated. */
 int avs_core_set_control_percent(struct avs_core *core, const char *name_part,
 				 unsigned int percent);
-int avs_core_set_volume_percent(struct avs_core *core, unsigned int percent);
+
+/* Variants of @fe_name, first = default; 48 kHz only when it has any.
+ * Returns how many were written to @out (<= @max), or -ENOENT. */
+int avs_core_fe_variants(struct avs_core *core, const char *fe_name,
+			 struct avs_core_fmt *out, int max);
+
+/* Makes the FE template's variant with @bits valid bits / @channels (0 =
+ * any) the one used for @fe_name. -ENOENT: no such variant, first kept. */
+int avs_core_select_variant(struct avs_core *core, const char *fe_name,
+			    unsigned int bits, unsigned int channels);
 
 /*
  * One playback stream = one FE path + the BE path its pipeline binds to.

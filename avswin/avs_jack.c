@@ -513,7 +513,10 @@ AvsJackStart(
             anyHeadphone = TRUE;
         }
     }
-    if (!anyHeadphone || ctx->JackEnabled || AvsConfigReadUlong("JackDetect", 1) == 0)
+    // Jack state comes from da7219.sys's HID collection; other headset
+    // codecs have no such source here, so default off for them.
+    ULONG jackDefault = (_stricmp(ctx->Board.Headset.Codec, "DLGS7219") == 0) ? 1 : 0;
+    if (!anyHeadphone || ctx->JackEnabled || AvsConfigReadUlong("JackDetect", jackDefault) == 0)
     {
         return STATUS_SUCCESS;
     }

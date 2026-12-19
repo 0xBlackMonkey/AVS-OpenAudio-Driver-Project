@@ -17,6 +17,11 @@
 // This file owns steps 1-4 (AvsDspCoreResetStall) and 6-7
 // (AvsDspReleaseStallAndWaitRom), with CLDMA setup deliberately left
 // to happen in between, orchestrated by AvsDspBoot() in avs_boot.c.
+//
+// Apollo Lake (avs_hdaload.c) reuses AvsDspCoreResetStall with power mask
+// 0x3 / run mask 0x1, then the small helpers at the end of this file
+// (AvsDspIntControl, AvsDspUnstallCore, AvsDspPowerDownCores) in the order
+// of upstream avs_hda_init_rom().
 
 #include "driver.h"
 
@@ -113,6 +118,7 @@ AvsDspShutdown(
 NTSTATUS
 AvsDspCoreResetStall(
     _In_ PAVS_DEVICE_CONTEXT ctx,
+    ULONG powerMask,
     ULONG coreMask
     )
 {
@@ -127,7 +133,14 @@ AvsDspCoreResetStall(
 
     // Step 0: release link-stereo-reset and enable clock gating via PCI
     // config space -- required before ADSPCS SPA/CPA responds at all.
-    if (ctx->PciConfig.GetBusData && ctx->PciConfig.SetBusData)
+    // CLDMA platforms only: the APL loader (avs_hdaload.c) instead keeps
+    // power/clock gating OFF for the whole code load, as upstream
+    // avs_load_firmware() does, and turns them back on afterwards.
+    if (!ctx->Plat->Cldma)
+    {
+        // nothing here -- see AvsHdaLoadBasefw()
+    }
+    else if (ctx->PciConfig.GetBusData && ctx->PciConfig.SetBusData)
     {
         UCHAR pgctl = 0;
         UCHAR cgctl = 0;
@@ -177,50 +190,59 @@ AvsDspCoreResetStall(
     // its stale FW_STATUS (0xF) satisfies the ROM/basefw polls below while
     // the ROM hasn't actually re-run -- and FW_READY never comes.
     val = READ_REGISTER_ULONG(adspcsReg);
-    if (val != 0xFFFFFFFFu && (val & AVS_ADSPCS_CPA_MASK(coreMask)) != 0)
+    if (val != 0xFFFFFFFFu && (val & AVS_ADSPCS_CPA_MASK(powerMask)) != 0)
     {
         AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
             "AVS: DSP still powered (ADSPCS=0x%08X, FW_STATUS=0x%08X) -- power-cycling first\n",
-            val, READ_REGISTER_ULONG((PULONG)(ctx->DspBar.Base.baseptr + AVS_FW_REG_STATUS))));
+            val, READ_REGISTER_ULONG((PULONG)(ctx->DspBar.Base.baseptr + AVS_FW_REG_STATUS(ctx)))));
         AvsDspShutdown(ctx, AVS_ALL_CORES_MASK);
     }
 
-    // Step 1: request power for this core mask (set SPA).
+    // Step 1: request power for the whole power mask (set SPA).
     val = READ_REGISTER_ULONG(adspcsReg);
-    val |= AVS_ADSPCS_SPA_MASK(coreMask);
+    val |= AVS_ADSPCS_SPA_MASK(powerMask);
     WRITE_REGISTER_ULONG(adspcsReg, val);
 
     {
         ULONG afterWrite = READ_REGISTER_ULONG(adspcsReg);
         AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
             "AVS: wrote SPA (mask 0x%X), immediate readback ADSPCS=0x%08X (SPA bit %s)\n",
-            coreMask, afterWrite,
-            (afterWrite & AVS_ADSPCS_SPA_MASK(coreMask)) ? "SET" : "NOT set"));
+            powerMask, afterWrite,
+            (afterWrite & AVS_ADSPCS_SPA_MASK(powerMask)) ? "SET" : "NOT set"));
     }
 
     // Step 2: wait for CPA to reflect SPA -- core power domain is live.
     status = AvsPollAdspcs(
         ctx,
-        AVS_ADSPCS_CPA_MASK(coreMask),
-        AVS_ADSPCS_CPA_MASK(coreMask),
+        AVS_ADSPCS_CPA_MASK(powerMask),
+        AVS_ADSPCS_CPA_MASK(powerMask),
         AVS_ADSPCS_TIMEOUT_US);
     if (!NT_SUCCESS(status))
     {
         AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-            "AVS: core power-up failed for mask 0x%X\n", coreMask));
+            "AVS: core power-up failed for mask 0x%X\n", powerMask));
         return status;
     }
 
-    // Step 3+4: hold core in stall and reset before releasing reset.
+    // Step 3+4: hold every powered core in stall and reset; only @coreMask
+    // leaves reset below (APL: core 1 stays in reset until powered down
+    // again after ROM init, as in the C523N trace).
     val = READ_REGISTER_ULONG(adspcsReg);
-    val |= AVS_ADSPCS_CSTALL_MASK(coreMask);
-    val |= AVS_ADSPCS_CRST_MASK(coreMask);
+    val |= AVS_ADSPCS_CSTALL_MASK(powerMask);
+    val |= AVS_ADSPCS_CRST_MASK(powerMask);
     WRITE_REGISTER_ULONG(adspcsReg, val);
 
     // Step 4.5: the core is powered, in reset and stalled -- clear the
     // SRAM status word so only what the ROM writes from now on counts
     // (belt and braces next to Step 0.9; the ROM rewrites it anyway).
-    WRITE_REGISTER_ULONG((PULONG)(ctx->DspBar.Base.baseptr + AVS_FW_REG_STATUS), 0);
+    // SKL/KBL only: upstream never touches SRAM while the core is stalled
+    // ("memory windows may not be configured properly so avoid accessing
+    // SRAM", ipc.c), and on the C523N this write left FW_ERROR=0xECC00302
+    // and a ROM that never answered ROM_CONTROL.
+    if (ctx->Plat->Cldma)
+    {
+        WRITE_REGISTER_ULONG((PULONG)(ctx->DspBar.Base.baseptr + AVS_FW_REG_STATUS(ctx)), 0);
+    }
 
     // Step 5: deassert CRST -- core exits reset (still stalled). CSTALL
     // is intentionally left asserted here -- CLDMA must be reset and
@@ -302,21 +324,7 @@ AvsDspReleaseStallAndWaitRom(
     //   2. HIPCCTL.BUSY|DONE -- the HIPC block's own local enable, which
     //      gates whether the DSP ever actually asserts ADSPIS_IPC in
     //      the first place.
-    {
-        PULONG adspicReg = (PULONG)(ctx->DspBar.Base.baseptr + AVS_ADSP_REG_ADSPIC);
-        ULONG adspic = READ_REGISTER_ULONG(adspicReg);
-        adspic |= AVS_ADSPIC_IPC;
-        WRITE_REGISTER_ULONG(adspicReg, adspic);
-
-        PULONG hipcctlReg = (PULONG)(ctx->DspBar.Base.baseptr + SKL_ADSP_REG_HIPCCTL);
-        ULONG hipcctl = READ_REGISTER_ULONG(hipcctlReg);
-        hipcctl |= AVS_ADSP_HIPCCTL_BUSY | AVS_ADSP_HIPCCTL_DONE;
-        WRITE_REGISTER_ULONG(hipcctlReg, hipcctl);
-
-        AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-            "AVS: ADSPIC=0x%08X HIPCCTL=0x%08X after enabling IPC interrupt gates (post-CSTALL)\n",
-            READ_REGISTER_ULONG(adspicReg), READ_REGISTER_ULONG(hipcctlReg)));
-    }
+    AvsDspIntControl(ctx, TRUE);
 
     // Step 7: poll the SRAM-based firmware status register (NOT ADSPCS)
     // for the ROM's own init-done flag -- confirmed from upstream
@@ -324,7 +332,7 @@ AvsDspReleaseStallAndWaitRom(
     // allowed to start.
     {
         ULONG elapsed = 0;
-        PULONG fwStatusReg = (PULONG)(ctx->DspBar.Base.baseptr + AVS_FW_REG_STATUS);
+        PULONG fwStatusReg = (PULONG)(ctx->DspBar.Base.baseptr + AVS_FW_REG_STATUS(ctx));
 
         for (;;)
         {
@@ -346,7 +354,7 @@ AvsDspReleaseStallAndWaitRom(
             if (elapsed >= SKL_ROM_INIT_TIMEOUT_US)
             {
                 ULONG fwError = READ_REGISTER_ULONG(
-                    (PULONG)(ctx->DspBar.Base.baseptr + AVS_FW_REG_ERROR));
+                    (PULONG)(ctx->DspBar.Base.baseptr + AVS_FW_REG_ERROR(ctx)));
                 AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                     "AVS: ROM init timeout, FW_STATUS=0x%08X, FW_ERROR=0x%08X\n",
                     fwStatus, fwError));
@@ -357,4 +365,70 @@ AvsDspReleaseStallAndWaitRom(
             elapsed += AVS_ROM_INIT_POLLING_US;
         }
     }
+}
+
+// ------------------------------------------------- helpers (APL ROM boot)
+
+// upstream avs_dsp_interrupt_control(): "No particular bit setting order.
+// All of these are required to have a functional SW <-> FW communication."
+VOID
+AvsDspIntControl(
+    _In_ PAVS_DEVICE_CONTEXT ctx,
+    BOOLEAN Enable
+    )
+{
+    PULONG adspicReg = (PULONG)(ctx->DspBar.Base.baseptr + AVS_ADSP_REG_ADSPIC);
+    PULONG hipcctlReg = (PULONG)(ctx->DspBar.Base.baseptr + SKL_ADSP_REG_HIPCCTL);
+    ULONG adspic = READ_REGISTER_ULONG(adspicReg);
+    ULONG hipcctl = READ_REGISTER_ULONG(hipcctlReg);
+
+    if (Enable)
+    {
+        adspic |= AVS_ADSPIC_IPC;
+        hipcctl |= AVS_ADSP_HIPCCTL_BUSY | AVS_ADSP_HIPCCTL_DONE;
+    }
+    else
+    {
+        adspic &= ~AVS_ADSPIC_IPC;
+        hipcctl &= ~(AVS_ADSP_HIPCCTL_BUSY | AVS_ADSP_HIPCCTL_DONE);
+    }
+    WRITE_REGISTER_ULONG(adspicReg, adspic);
+    WRITE_REGISTER_ULONG(hipcctlReg, hipcctl);
+
+    AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+        "AVS: IPC interrupt gates %s, ADSPIC=0x%08X HIPCCTL=0x%08X\n",
+        Enable ? "on" : "off", READ_REGISTER_ULONG(adspicReg), READ_REGISTER_ULONG(hipcctlReg)));
+}
+
+NTSTATUS
+AvsDspUnstallCore(
+    _In_ PAVS_DEVICE_CONTEXT ctx,
+    ULONG coreMask
+    )
+{
+    PULONG adspcsReg = (PULONG)(ctx->DspBar.Base.baseptr + AVS_ADSP_REG_ADSPCS);
+    ULONG val = READ_REGISTER_ULONG(adspcsReg) & ~AVS_ADSPCS_CSTALL_MASK(coreMask);
+
+    WRITE_REGISTER_ULONG(adspcsReg, val);
+    return AvsPollAdspcs(ctx, AVS_ADSPCS_CSTALL_MASK(coreMask), 0, AVS_ADSPCS_TIMEOUT_US);
+}
+
+// upstream avs_dsp_core_power(adev, mask, false) for a core that may still
+// be held in reset/stall: stall + reset first (as avs_dsp_core_disable()),
+// then SPA off and wait for CPA to drop.
+NTSTATUS
+AvsDspPowerDownCores(
+    _In_ PAVS_DEVICE_CONTEXT ctx,
+    ULONG coreMask
+    )
+{
+    PULONG adspcsReg = (PULONG)(ctx->DspBar.Base.baseptr + AVS_ADSP_REG_ADSPCS);
+    ULONG val;
+
+    val = READ_REGISTER_ULONG(adspcsReg) | AVS_ADSPCS_CSTALL_MASK(coreMask) | AVS_ADSPCS_CRST_MASK(coreMask);
+    WRITE_REGISTER_ULONG(adspcsReg, val);
+
+    val = READ_REGISTER_ULONG(adspcsReg) & ~AVS_ADSPCS_SPA_MASK(coreMask);
+    WRITE_REGISTER_ULONG(adspcsReg, val);
+    return AvsPollAdspcs(ctx, AVS_ADSPCS_CPA_MASK(coreMask), 0, AVS_ADSPCS_TIMEOUT_US);
 }

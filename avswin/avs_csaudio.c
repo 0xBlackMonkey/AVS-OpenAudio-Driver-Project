@@ -121,15 +121,11 @@ AvsCsAudioRegisterDsp(
 {
     UNREFERENCED_PARAMETER(ctx);
 
-    ULONG typeDsp = AvsConfigReadUlong("CSAudioEndpointTypeDSP", 0);
-    ULONG requestRegister = AvsConfigReadUlong("CSAudioEndpointRegister", 0);
-
-    return AvsCsAudioNotify(typeDsp, requestRegister);
+    return AvsCsAudioNotify(AVS_CSAUDIO_TYPE_DSP, AVS_CSAUDIO_REQ_REGISTER);
 }
 
-// Broadcasts stream start/stop for one endpoint type. opengmaxcodec only
-// reacts to CSAudioEndpointTypeSpeaker; the headphone codec driver's
-// type value comes from avswin.cfg per endpoint (Endpoint<n>CsAudioType).
+// Broadcasts stream start/stop for one endpoint type. opengmaxcodec and
+// max98357a react to CSAudioEndpointTypeSpeaker.
 NTSTATUS
 AvsCsAudioEndpointStartStop(
     _In_ PAVS_DEVICE_CONTEXT ctx,
@@ -137,5 +133,7 @@ AvsCsAudioEndpointStartStop(
     _In_ BOOLEAN Start
     )
 {
-    return AvsCsAudioNotify(EndpointType, Start ? ctx->CfgCsAudioStart : ctx->CfgCsAudioStop);
+    UNREFERENCED_PARAMETER(ctx);
+
+    return AvsCsAudioNotify(EndpointType, Start ? AVS_CSAUDIO_REQ_START : AVS_CSAUDIO_REQ_STOP);
 }

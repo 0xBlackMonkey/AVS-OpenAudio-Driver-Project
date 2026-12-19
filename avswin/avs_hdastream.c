@@ -75,70 +75,6 @@ AvsFlushCacheRange(
     _mm_mfence();
 }
 
-#define AVS_TEST_TONE_FREQ_HZ       440
-
-// One full sine period, 64 points, amplitude 32767 (integer table: no
-// kernel floating point needed).
-static const SHORT AvsSine64[64] = {
-         0,   3212,   6393,   9512,  12539,  15446,  18204,  20787,
-     23170,  25329,  27245,  28898,  30273,  31356,  32137,  32609,
-     32767,  32609,  32137,  31356,  30273,  28898,  27245,  25329,
-     23170,  20787,  18204,  15446,  12539,   9512,   6393,   3212,
-         0,  -3212,  -6393,  -9512, -12539, -15446, -18204, -20787,
-    -23170, -25329, -27245, -28898, -30273, -31356, -32137, -32609,
-    -32767, -32609, -32137, -31356, -30273, -28898, -27245, -25329,
-    -23170, -20787, -18204, -15446, -12539,  -9512,  -6393,  -3212,
-};
-
-// Fills Buffer with an interleaved 440 Hz sine, all channels equal.
-// Phase accumulator in 16.16 fixed point over the 64-entry table; the
-// buffer is replayed in a loop by the DMA, so a small click at the wrap
-// point is expected. Amplitude: avswin.cfg TestToneAmplitude (16-bit scale).
-// 32-bit containers get the sample MSB-aligned (<< 16).
-VOID
-AvsFillTestTone(
-    _Out_writes_bytes_(Size) PUCHAR Buffer,
-    _In_ ULONG Size,
-    _In_ ULONG SampleRate,
-    _In_ ULONG ContainerBits,
-    _In_ ULONG NumChannels
-    )
-{
-    ULONG amplitude = AvsConfigReadUlong("TestToneAmplitude", 3000);
-    if (amplitude > 32767)
-    {
-        amplitude = 32767;
-    }
-
-    ULONG bytesPerSample = ContainerBits / 8;
-    ULONG frameBytes = bytesPerSample * NumChannels;
-    ULONG frames = (frameBytes != 0) ? Size / frameBytes : 0;
-    // table steps per sample, 16.16: 64 * f / rate
-    ULONG step = (ULONG)(((ULONGLONG)64 * AVS_TEST_TONE_FREQ_HZ << 16) / SampleRate);
-    ULONG phase = 0;
-
-    RtlZeroMemory(Buffer, Size);
-
-    for (ULONG f = 0; f < frames; f++)
-    {
-        LONG v = ((LONG)AvsSine64[(phase >> 16) & 63] * (LONG)amplitude) / 32767;
-        PUCHAR frame = Buffer + (SIZE_T)f * frameBytes;
-
-        for (ULONG ch = 0; ch < NumChannels; ch++)
-        {
-            if (bytesPerSample == 2)
-            {
-                ((PSHORT)frame)[ch] = (SHORT)v;
-            }
-            else if (bytesPerSample == 4)
-            {
-                ((PLONG)frame)[ch] = v * 65536;
-            }
-        }
-        phase += step;
-    }
-}
-
 // ---- Read-only BAR0 stream diagnostics --------------------------------------
 //
 // Register layout from the public HD Audio spec / include/sound/hda_register.h:
@@ -264,57 +200,6 @@ AvsHostStreamDumpRegs(
         (ctx->Ppcap != NULL) ? ((ppctl >> idx) & 1u) : 0xFFu));
 }
 
-VOID
-AvsHostStreamProbePosition(
-    _In_ PAVS_DEVICE_CONTEXT ctx,
-    _In_ PAVS_HOST_STREAM hs,
-    _In_ PCSTR Label
-    )
-{
-    if (hs->Handle == NULL)
-    {
-        return;
-    }
-
-    PUCHAR sd = AvsHdaFindStreamSd(ctx, hs, NULL);
-    static const ULONG delaysMs[5] = { 0, 10, 40, 150, 300 };
-    ULONG prevLpib = 0, prevPos = 0;
-    BOOLEAN lpibMoved = FALSE, posMoved = FALSE;
-
-    for (ULONG i = 0; i < 5; i++)
-    {
-        if (delaysMs[i] != 0)
-        {
-            LARGE_INTEGER delay;
-            delay.QuadPart = -((LONGLONG)delaysMs[i] * 10000);
-            KeDelayExecutionThread(KernelMode, FALSE, &delay);
-        }
-
-        ULONG pos = (ctx->AdspInterface.StreamPosition != NULL)
-            ? ctx->AdspInterface.StreamPosition(ctx->AdspInterface.Context, hs->Handle)
-            : 0xFFFFFFFFu;
-        ULONG lpib = (sd != NULL) ? READ_REGISTER_ULONG((PULONG)(sd + AVS_HDA_SD_LPIB)) : 0xFFFFFFFFu;
-        ULONG sts = (sd != NULL) ? (READ_REGISTER_ULONG((PULONG)(sd + AVS_HDA_SD_CTL)) >> 24) : 0xFFu;
-
-        if (i > 0)
-        {
-            if (lpib != prevLpib) lpibMoved = TRUE;
-            if (pos != prevPos) posMoved = TRUE;
-        }
-        prevLpib = lpib;
-        prevPos = pos;
-
-        AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-            "AVS: [%s] t+%lums: posbuf=%lu LPIB=%lu SD_STS=0x%02X (BCIS=%u FIFOE=%u DESE=%u)\n",
-            Label, delaysMs[i], pos, lpib, sts,
-            (sts >> 2) & 1u, (sts >> 3) & 1u, (sts >> 4) & 1u));
-    }
-
-    AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-        "AVS: [%s] VERDICT: LPIB %s, posbuf %s\n", Label,
-        lpibMoved ? "MOVING (host DMA really runs)" : "FROZEN",
-        posMoved ? "MOVING" : "FROZEN (normal if DPLBASE disabled)"));
-}
 
 // ------------------------------------------------------------ host stream
 

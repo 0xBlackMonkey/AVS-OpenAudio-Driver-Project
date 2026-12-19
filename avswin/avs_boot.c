@@ -152,6 +152,9 @@ AvsAdspInterruptCallback(
             // same idiom as the HIPCT_BUSY clear above. Without this the
             // DONE condition never de-asserts and the interrupt storms.
             WRITE_REGISTER_ULONG((PULONG)(dspBar + SKL_ADSP_REG_HIPCIE), hipcie);
+            // The APL ROM answers ROM_CONTROL with DONE only (no HIPCT
+            // reply); avs_hdaload.c polls this flag (done_completion).
+            InterlockedExchange(&ctx->IpcDoneAck, 1);
             handled = TRUE;
         }
 
@@ -224,9 +227,10 @@ AvsQueryAdspInterface(
 
 // ------------------------------------------------------------ DSP boot
 
-// Core reset/stall -> CLDMA prepare -> release stall, wait ROM -> basefw
-// transfer -> FW_READY. Order from upstream avs_cldma_load_basefw() /
-// avs_dsp_load_basefw().
+// SKL/KBL: core reset/stall -> CLDMA prepare -> release stall, wait ROM ->
+// basefw transfer -> FW_READY (upstream avs_cldma_load_basefw()).
+// APL: AvsHdaLoadBasefw() (upstream avs_hda_load_basefw()) -> FW_READY.
+// Both as in avs_dsp_load_basefw().
 static NTSTATUS
 AvsDspBoot(
     _In_ PAVS_DEVICE_CONTEXT ctx
@@ -243,7 +247,21 @@ AvsDspBoot(
     KeClearEvent(&ctx->FwReadyEvent);
     ctx->DspFirmwareLoaded = FALSE;
 
-    status = AvsDspCoreResetStall(ctx, AVS_MAIN_CORE_MASK);
+    if (!ctx->Plat->Cldma)
+    {
+        // Apollo Lake: ROM_CONTROL boot config + HDA host stream
+        // (avs_hdaload.c), returns at FW_ENTERED.
+        status = AvsHdaLoadBasefw(ctx);
+        if (!NT_SUCCESS(status))
+        {
+            AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                "AVS: HDA-stream basefw load failed: 0x%X\n", status));
+            return status;
+        }
+        goto wait_fw_ready;
+    }
+
+    status = AvsDspCoreResetStall(ctx, ctx->Plat->CoreInitMask, AVS_MAIN_CORE_MASK);
     if (!NT_SUCCESS(status))
     {
         AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
@@ -275,6 +293,7 @@ AvsDspBoot(
             "AVS: CLDMA basefw transfer failed: 0x%X\n", status));
     }
 
+wait_fw_ready:
     // FW_STATUS==BASEFW_ENTERED and the FW_READY IPC notification are two
     // different signals; nothing may be sent before FW_READY (loader.c).
     timeout.QuadPart = -((LONGLONG)AVS_FW_INIT_TIMEOUT_MS * 10000);
@@ -371,6 +390,27 @@ AvsDeviceStart(
     }
     ctx->AdspInterfaceValid = TRUE;
 
+    // Platform (SRAM layout, cores, code loading) from the controller id
+    // sklhdaudbus passes in the interface (CSAUDIO\ADSP&CTLR_DEV_xxxx).
+    ctx->Plat = AvsPlatformForDevice(ctx->AdspInterface.CtlrDevId);
+    if (ctx->Plat == NULL)
+    {
+        AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+            "AVS: audio DSP 8086:%04X is not an AVS (cAVS 1.5) part this driver supports -- "
+            "Gemini Lake and newer Chromebooks need SOF firmware\n",
+            ctx->AdspInterface.CtlrDevId));
+        if (ctx->AdspInterface.InterfaceDereference != NULL)
+        {
+            ctx->AdspInterface.InterfaceDereference(ctx->AdspInterface.Context);
+        }
+        ctx->AdspInterfaceValid = FALSE;
+        return STATUS_NOT_SUPPORTED;
+    }
+    AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+        "AVS: audio DSP 8086:%04X -> platform \"%s\" (SRAM 0x%X, cores 0x%X, %s)\n",
+        ctx->AdspInterface.CtlrDevId, ctx->Plat->Name, ctx->Plat->SramBase,
+        ctx->Plat->CoreInitMask, ctx->Plat->Cldma ? "CLDMA" : "HDA-stream code loading"));
+
     RtlZeroMemory(&ctx->Nhlt, sizeof(ctx->Nhlt));
     status = ctx->AdspInterface.GetResources(
         ctx->AdspInterface.Context,
@@ -394,9 +434,13 @@ AvsDeviceStart(
 
     AvsNhltDumpEndpoints(ctx);
 
+    // Codecs, SSPs, topologies: once per start (avs-settings' Apply
+    // restarts the device to re-detect), kept across suspend/resume.
+    AvsBoardSelect(ctx);
+
     AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
         "AVS: FW_STATUS before any register write = 0x%08X\n",
-        READ_REGISTER_ULONG((PULONG)(ctx->DspBar.Base.baseptr + AVS_FW_REG_STATUS))));
+        READ_REGISTER_ULONG((PULONG)(ctx->DspBar.Base.baseptr + AVS_FW_REG_STATUS(ctx)))));
 
     if (ctx->AdspInterface.RegisterInterrupt != NULL)
     {
@@ -415,8 +459,6 @@ AvsDeviceStart(
     {
         ctx->CfgHostStreamFrags = 2;
     }
-    ctx->CfgCsAudioStart = AvsConfigReadUlong("CSAudioEndpointStart", 1);
-    ctx->CfgCsAudioStop = AvsConfigReadUlong("CSAudioEndpointStop", 2);
     ctx->HwStarted = TRUE;
 
     // Announce ourselves to CoolStar codec drivers (avs_csaudio.c).
@@ -427,13 +469,13 @@ AvsDeviceStart(
     if (NT_SUCCESS(status))
     {
         AvsPortDiscoverEndpoints(ctx);
-        AvsPortBootBeep(ctx);
     }
     KeReleaseMutex(&ctx->CoreLock, FALSE);
 
     // Headphone jack state from da7219.sys (needs the endpoint list).
     if (NT_SUCCESS(status))
     {
+        AvsBoardPublishRuntime(ctx);
         AvsJackStart(ctx);
     }
 

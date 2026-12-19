@@ -298,8 +298,8 @@ AvsIpcSendCore(
         ULONG hipcte = READ_REGISTER_ULONG((PULONG)(dspBar + SKL_ADSP_REG_HIPCTE));
         ULONG hipcie = READ_REGISTER_ULONG((PULONG)(dspBar + SKL_ADSP_REG_HIPCIE));
         ULONG hipcctl = READ_REGISTER_ULONG((PULONG)(dspBar + SKL_ADSP_REG_HIPCCTL));
-        ULONG fwStatus = READ_REGISTER_ULONG((PULONG)(dspBar + AVS_FW_REG_STATUS));
-        ULONG fwError = READ_REGISTER_ULONG((PULONG)(dspBar + AVS_FW_REG_ERROR));
+        ULONG fwStatus = READ_REGISTER_ULONG((PULONG)(dspBar + AVS_FW_REG_STATUS(ctx)));
+        ULONG fwError = READ_REGISTER_ULONG((PULONG)(dspBar + AVS_FW_REG_ERROR(ctx)));
 
         AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
             "AVS: IPC send -- no reply within %lu ms (wait status 0x%X)\n",

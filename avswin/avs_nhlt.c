@@ -356,3 +356,122 @@ AvsNhltDumpEndpoints(
         cursor += ep->Length;
     }
 }
+
+// Per-SSP/DMIC summary for board detection (SoundParamDetect=Nhlt).
+// Directions per the NHLT spec: 0 render, 1 capture, 2 render with
+// loopback, 3 feedback. A "capture" with more than 2 channels is how
+// Chromebook tables describe smart-amp I/V feedback (C434 SSP0: 4ch).
+VOID
+AvsNhltSummarize(
+    _In_reads_bytes_opt_(Size) const VOID* Blob,
+    _In_ SIZE_T Size,
+    _Out_ AVS_NHLT_SUMMARY* Out
+    )
+{
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (Blob == NULL || Size < sizeof(AVS_NHLT_TABLE))
+    {
+        return;
+    }
+
+    const AVS_NHLT_TABLE* table = (const AVS_NHLT_TABLE*)Blob;
+    if (RtlCompareMemory(table->Header.Signature, "NHLT", 4) != 4)
+    {
+        return;
+    }
+    Out->Valid = TRUE;
+
+    ULONGLONG blobEnd = (ULONGLONG)Blob + Size;
+    const UCHAR* cursor = (const UCHAR*)Blob + sizeof(AVS_NHLT_TABLE);
+
+    for (ULONG i = 0; i < table->EndpointCount; i++)
+    {
+        if ((ULONGLONG)cursor + sizeof(AVS_NHLT_ENDPOINT) > blobEnd)
+        {
+            break;
+        }
+        const AVS_NHLT_ENDPOINT* ep = (const AVS_NHLT_ENDPOINT*)cursor;
+        if (ep->Length < sizeof(AVS_NHLT_ENDPOINT) || (ULONGLONG)cursor + ep->Length > blobEnd)
+        {
+            break;
+        }
+        ULONGLONG epEnd = (ULONGLONG)cursor + ep->Length;
+
+        // highest channel count among this endpoint's formats
+        UCHAR maxCh = 0;
+        ULONG bitsMask = 0, chMask = 0;
+        const UCHAR* fmt = (const UCHAR*)&ep->Config + sizeof(ULONG) + ep->Config.Size;
+        if ((ULONGLONG)fmt + 1 <= epEnd)
+        {
+            UCHAR count = *fmt++;
+            for (UCHAR f = 0; f < count; f++)
+            {
+                if ((ULONGLONG)fmt + AVS_NHLT_WAV_FMT_EXT_SIZE + sizeof(ULONG) > epEnd)
+                {
+                    break;
+                }
+                const AVS_WAV_FMT_EXT* w = (const AVS_WAV_FMT_EXT*)fmt;
+                ULONG capsSize = *(const ULONG*)(fmt + AVS_NHLT_WAV_FMT_EXT_SIZE);
+                if (w->Fmt.Channels > maxCh && w->Fmt.Channels < 256)
+                {
+                    maxCh = (UCHAR)w->Fmt.Channels;
+                }
+                if (w->Sample == 16 || w->Sample == 24 || w->Sample == 32)
+                {
+                    bitsMask |= 1u << (w->Sample / 8);
+                }
+                if (w->Fmt.Channels < 32)
+                {
+                    chMask |= 1u << w->Fmt.Channels;
+                }
+                fmt += AVS_NHLT_WAV_FMT_EXT_SIZE + sizeof(ULONG);
+                if ((ULONGLONG)fmt + capsSize > epEnd)
+                {
+                    break;
+                }
+                fmt += capsSize;
+            }
+        }
+
+        if (ep->LinkType == 2) // PDM (DMIC)
+        {
+            Out->Dmic = TRUE;
+            Out->DmicBitsMask |= bitsMask;
+            Out->DmicChMask |= chMask;
+            if (maxCh > Out->DmicMaxCh)
+            {
+                Out->DmicMaxCh = maxCh;
+            }
+        }
+        else if (ep->LinkType == 3 && ep->VirtualBusId < AVS_NHLT_MAX_SSP) // SSP
+        {
+            AVS_NHLT_SSP_INFO* s = &Out->Ssp[ep->VirtualBusId];
+
+            if (ep->Direction == 0 || ep->Direction == 2)
+            {
+                s->Render = TRUE;
+                if (maxCh > s->MaxRenderCh)
+                {
+                    s->MaxRenderCh = maxCh;
+                }
+            }
+            else
+            {
+                if (ep->Direction == 3 || maxCh > 2)
+                {
+                    s->Feedback = TRUE;
+                }
+                else
+                {
+                    s->Capture = TRUE;
+                }
+                if (maxCh > s->MaxCaptureCh)
+                {
+                    s->MaxCaptureCh = maxCh;
+                }
+            }
+        }
+
+        cursor += ep->Length;
+    }
+}

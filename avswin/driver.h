@@ -6,7 +6,7 @@
 // top and only sees avs_api.h.
 //
 // We are a function driver on sklhdaudbus's CSAUDIO\ADSP child PDO. The
-// bus driver owns the PCI device (8086:9D71) and hands us mapped BARs,
+// bus driver owns the PCI device (8086:9D70/9D71/5A98) and hands us mapped BARs,
 // the NHLT, the IPC interrupt and HDA host streams through the
 // GUID_ADSP_BUS_INTERFACE query-interface contract (adsp.h).
 
@@ -48,9 +48,35 @@ typedef struct _PCI_BAR {
 // Debug Print Filter (or DebugView's "Enable Verbose Kernel Output").
 #define AVS_KDPRINT(_x_)    DbgPrintEx _x_
 
-// Data files: avswin.cfg, topologies (*-tplg.bin), dsp_basefw.bin
+// Data files: avswin.cfg, topologies (*-tplg.bin), <platform>\dsp_basefw.bin
 #define AVS_DATA_DIR        L"\\SystemRoot\\System32\\drivers\\avs\\"
-#define AVS_CSAUDIO_NONE    0xFFFFFFFFu
+// CSAudio protocol of CoolStar's codec drivers (enums from opengmaxcodec.h /
+// max98357a.c): endpointType and endpointRequest values.
+#define AVS_CSAUDIO_NONE            0xFFFFFFFFu
+#define AVS_CSAUDIO_TYPE_DSP        0
+#define AVS_CSAUDIO_TYPE_SPEAKER    1
+#define AVS_CSAUDIO_TYPE_HEADPHONE  2
+#define AVS_CSAUDIO_REQ_REGISTER    0
+#define AVS_CSAUDIO_REQ_START       1
+#define AVS_CSAUDIO_REQ_STOP        2
+
+// ---- Platform descriptor (avs_platform.c) ----------------------------------
+// What upstream keeps in struct avs_spec / avs_sram_spec / avs_hipc_spec,
+// reduced to what differs between the cAVS 1.5 parts we drive.
+typedef struct _AVS_PLATFORM
+{
+    PCSTR       Name;               // "skl" (SKL + KBL) or "apl"
+    PCWSTR      FwSubdir;           // firmware folder under AVS_DATA_DIR
+    ULONG       SramBase;           // SRAM window 0 offset in BAR4
+    ULONG       SramWindowSize;     // distance between SRAM windows
+    ULONG       CoreInitMask;       // cores powered for the ROM boot
+    BOOLEAN     Cldma;              // TRUE: code loader DMA (SKL/KBL),
+                                    // FALSE: ROM_CONTROL + HDA host stream (APL)
+} AVS_PLATFORM;
+
+// Picks the descriptor for the controller's PCI device id. NULL: unsupported
+// (Gemini Lake and newer need SOF firmware -- logged by the caller).
+const AVS_PLATFORM* AvsPlatformForDevice(_In_ USHORT PciDeviceId);
 
 // ---- HDA host stream (one per open WaveRT stream) ---------------------------
 // sklhdaudbus owns the stream registers; GetRenderStream/PrepareDSP give us
@@ -89,6 +115,59 @@ typedef struct _AVS_RT_STREAM
     struct avs_core_stream* Core;   // DSP paths, NULL = not open
 } AVS_RT_STREAM;
 
+// ---- board description (avs_board.c) ----------------------------------------
+// Which codec sits on which SSP and which topology drives it: what Linux'
+// board_selection.c decides. Picked once at device start, kept across
+// suspend/resume. Source: SoundParamDetect=Table (default, Linux table by
+// controller + ACPI codec IDs), Nhlt (SSP roles from NHLT, codec names from
+// ACPI) or Custom (the parameters in avswin.cfg).
+#define AVS_DETECT_TABLE    0
+#define AVS_DETECT_NHLT     1
+#define AVS_DETECT_CUSTOM   2
+
+#define AVS_SSP_NONE        0xFFFFFFFFu
+#define AVS_NHLT_MAX_SSP    6
+
+typedef struct _AVS_BOARD_LINK
+{
+    CHAR        Codec[16];      // ACPI ID, e.g. MX98927 ("" = role absent)
+    ULONG       Ssp;            // AVS_SSP_NONE = role absent
+    CHAR        Tplg[48];       // topology file in AVS_DATA_DIR
+    ULONG       Bits;           // FE valid bits of the variant to use, 0 = topology's first
+} AVS_BOARD_LINK;
+
+typedef struct _AVS_BOARD
+{
+    ULONG       Mode;           // AVS_DETECT_*
+    CHAR        Source[48];     // for the log and avs-settings
+    AVS_BOARD_LINK Speaker;     // amplifier
+    AVS_BOARD_LINK Headset;     // headphones + headset mic
+    BOOLEAN     Dmic;           // PCH DMIC (dmic-tplg.bin)
+    ULONG       DmicBits;       // 0 = topology's first variant (16)
+    ULONG       DmicChannels;   // 0 = topology's first variant (2)
+} AVS_BOARD;
+
+// What NHLT says about each SSP and the DMIC (avs_nhlt.c). Plain C on the
+// blob only, so it can be checked on a host against dumped tables.
+typedef struct _AVS_NHLT_SSP_INFO
+{
+    BOOLEAN     Render;
+    BOOLEAN     Capture;        // capture with at most 2 channels
+    BOOLEAN     Feedback;       // capture with >2 channels or direction "feedback"
+    UCHAR       MaxRenderCh;
+    UCHAR       MaxCaptureCh;
+} AVS_NHLT_SSP_INFO;
+
+typedef struct _AVS_NHLT_SUMMARY
+{
+    BOOLEAN     Valid;
+    AVS_NHLT_SSP_INFO Ssp[AVS_NHLT_MAX_SSP];
+    BOOLEAN     Dmic;
+    UCHAR       DmicMaxCh;
+    ULONG       DmicBitsMask;   // bit n/8 set: a PDM format with n (16/24/32) valid bits
+    ULONG       DmicChMask;     // bit n set: a PDM format with n channels
+} AVS_NHLT_SUMMARY;
+
 // ---- Device context -----------------------------------------------------
 typedef struct _AVS_DEVICE_CONTEXT
 {
@@ -100,6 +179,16 @@ typedef struct _AVS_DEVICE_CONTEXT
     BOOLEAN     InterruptRegistered;
     BOOLEAN     HwStarted;             // AvsDeviceStart completed (interface + resources)
     DEVICE_POWER_STATE PowerState;
+
+    const AVS_PLATFORM* Plat;          // from AdspInterface.CtlrDevId, set at start
+    AVS_BOARD   Board;                 // codecs/SSPs/topologies, set at start (avs_board.c)
+    ULONG       PortDspVolumeCtls;     // "DSP Volume" controls in the loaded topologies
+    ULONG       PortMicVolumeCtls;     // "DMIC Volume" controls
+    // what the loaded topologies offer, "bits/ch,..." first = default
+    // (avs-settings' format lists); set on every topology load
+    CHAR        PortSpkFormats[64];
+    CHAR        PortHsFormats[64];
+    CHAR        PortDmicFormats[96];
 
     PCI_BAR     HdaBar;                // BAR0, from GetResources
     PCI_BAR     DspBar;                // BAR4, from GetResources -- our register window
@@ -125,6 +214,7 @@ typedef struct _AVS_DEVICE_CONTEXT
     volatile ULONG IpcReplyHipct;
     volatile ULONG IpcReplyHipcte;
     BOOLEAN     IpcInfraInitialized;
+    volatile LONG IpcDoneAck;          // ISR saw HIPCIE_DONE (ROM_CONTROL ack, APL boot)
 
     // FW_READY notification (separate handshake from FW_STATUS polling,
     // upstream avs_dsp_load_basefw()); deferred through its own DPC.
@@ -135,8 +225,6 @@ typedef struct _AVS_DEVICE_CONTEXT
     BOOLEAN     IpcDumpPayloads;         // log every IPC message + hex-dump payloads
     BOOLEAN     CfgDebugStreams;         // host stream register dump on start
     ULONG       CfgHostStreamFrags;      // BDL entries per cyclic buffer
-    ULONG       CfgCsAudioStart;         // CSAudio endpointRequest values
-    ULONG       CfgCsAudioStop;
 
     // IPC reply payload capture: the ISR copies the uplink mailbox here
     // BEFORE acking HIPCT (upstream avs_dsp_receive_rx() order).
@@ -148,7 +236,7 @@ typedef struct _AVS_DEVICE_CONTEXT
     // the core (and so every IPC) happens under CoreLock, PASSIVE_LEVEL.
     KMUTEX      CoreLock;
     struct avs_core *PortCore;
-    PVOID       PortTplgBuf[4];         // topology file images, kept while the core lives
+    PVOID       PortTplgBuf[3];         // topology images (speaker, headset, DMIC), kept while the core lives
     ULONG       PortLinkMask;           // SSP ports used by the loaded topologies
 
     AVS_ENDPOINT Endpoints[AVS_MAX_ENDPOINTS];
@@ -195,8 +283,25 @@ C_ASSERT(sizeof(AVS_NOTIFY_RES_DATA) == 40);
 BOOL AvsAdspInterruptCallback(_In_ PVOID Context);
 
 // ---- DSP boot steps ----------------------------------------------------------
-NTSTATUS AvsDspCoreResetStall(_In_ PAVS_DEVICE_CONTEXT ctx, ULONG coreMask);
+// Powers @powerMask, holds all of it in stall+reset, then releases reset of
+// @coreMask only (still stalled). SKL: 1/1, APL ROM boot: 3/1.
+NTSTATUS AvsDspCoreResetStall(_In_ PAVS_DEVICE_CONTEXT ctx, ULONG powerMask, ULONG coreMask);
 NTSTATUS AvsDspReleaseStallAndWaitRom(_In_ PAVS_DEVICE_CONTEXT ctx, ULONG coreMask);
+// CSTALL release only (no ROM wait), as avs_dsp_core_stall(adev, mask, false).
+NTSTATUS AvsDspUnstallCore(_In_ PAVS_DEVICE_CONTEXT ctx, ULONG coreMask);
+// Drops power of @coreMask (stall+reset first), as avs_dsp_op(power, false).
+NTSTATUS AvsDspPowerDownCores(_In_ PAVS_DEVICE_CONTEXT ctx, ULONG coreMask);
+// avs_dsp_interrupt_control(): ADSPIC.IPC + HIPCCTL.BUSY|DONE on/off.
+VOID     AvsDspIntControl(_In_ PAVS_DEVICE_CONTEXT ctx, BOOLEAN Enable);
+// Firmware image: <AVS_DATA_DIR><plat>\dsp_basefw.bin (skl\ or apl\).
+// Contiguous buffer, MmFreeContiguousMemory.
+NTSTATUS AvsReadFirmwareFile(_In_ PAVS_DEVICE_CONTEXT ctx, _Out_ PVOID* Buffer, _Out_ PULONG Size);
+// Skips a leading $AE1 extended manifest (points into RawBuffer).
+NTSTATUS AvsStripExtManifest(_In_ PVOID RawBuffer, _In_ ULONG RawSize, _Out_ PVOID* Payload, _Out_ PULONG PayloadSize);
+// APL: ROM_CONTROL boot config + basefw over an HDA host stream
+// (upstream avs_hda_load_basefw + avs_hda_init_rom). Returns once the ROM
+// reports FW_ENTERED; the caller then waits for FW_READY.
+NTSTATUS AvsHdaLoadBasefw(_In_ PAVS_DEVICE_CONTEXT ctx);
 NTSTATUS AvsCldmaPrepare(_In_ PAVS_DEVICE_CONTEXT ctx);
 NTSTATUS AvsCldmaTriggerAndWaitBasefw(_In_ PAVS_DEVICE_CONTEXT ctx);
 VOID     AvsCldmaRelease(_In_ PAVS_DEVICE_CONTEXT ctx);
@@ -242,6 +347,15 @@ NTSTATUS AvsMailboxWriteDownlink(
 
 // ---- NHLT parsing -----------------------------------------------------------
 VOID AvsNhltDumpEndpoints(_In_ PAVS_DEVICE_CONTEXT ctx);
+VOID AvsNhltSummarize(_In_reads_bytes_opt_(Size) const VOID* Blob, _In_ SIZE_T Size, _Out_ AVS_NHLT_SUMMARY* Out);
+
+// ---- board selection (avs_board.c) -------------------------------------------
+// PASSIVE_LEVEL, at device start before the DSP boots: fills ctx->Board
+// and publishes it under the device's Device Parameters for avs-settings.
+VOID AvsBoardSelect(_In_ PAVS_DEVICE_CONTEXT ctx);
+// After the endpoints exist: formats in use and which DSP gain controls
+// the topologies have, for avs-settings.
+VOID AvsBoardPublishRuntime(_In_ PAVS_DEVICE_CONTEXT ctx);
 NTSTATUS AvsNhltFindFormatConfig(
     _In_ PAVS_DEVICE_CONTEXT ctx,
     _In_ UCHAR LinkType,
@@ -272,7 +386,6 @@ VOID     AvsPortDiscoverEndpoints(_In_ PAVS_DEVICE_CONTEXT ctx);
 VOID     AvsPortShutdown(_In_ PAVS_DEVICE_CONTEXT ctx);
 VOID     AvsPortSuspendStreams(_In_ PAVS_DEVICE_CONTEXT ctx);
 VOID     AvsPortResumeStreams(_In_ PAVS_DEVICE_CONTEXT ctx);
-VOID     AvsPortBootBeep(_In_ PAVS_DEVICE_CONTEXT ctx);
 
 // ---- headphone jack (avs_jack.c) --------------------------------------------
 VOID     AvsJackInit(_In_ PAVS_DEVICE_CONTEXT ctx);      // at create
@@ -297,10 +410,7 @@ ULONG AvsHostStreamPosition(_In_ PAVS_DEVICE_CONTEXT ctx, _In_ PAVS_HOST_STREAM 
 VOID  AvsHostStreamClose(_In_ PAVS_DEVICE_CONTEXT ctx, _Inout_ PAVS_HOST_STREAM hs);
 // Read-only register dump (SDn found by tag) + LPIB/posbuf sampling.
 VOID  AvsHostStreamDumpRegs(_In_ PAVS_DEVICE_CONTEXT ctx, _In_ PAVS_HOST_STREAM hs, _In_ PCSTR Label);
-VOID  AvsHostStreamProbePosition(_In_ PAVS_DEVICE_CONTEXT ctx, _In_ PAVS_HOST_STREAM hs, _In_ PCSTR Label);
 // Fills a buffer with a 440 Hz sine (diagnostic beep).
-VOID  AvsFillTestTone(_Out_writes_bytes_(Size) PUCHAR Buffer, _In_ ULONG Size, _In_ ULONG SampleRate,
-                      _In_ ULONG ContainerBits, _In_ ULONG NumChannels);
 
 // ---- Generic hex dump (IRQL-safe, uses only DbgPrintEx) ----------------------
 VOID AvsDumpHex(_In_ PCSTR Label, _In_reads_bytes_(Size) const UCHAR* Buf, _In_ ULONG Size);

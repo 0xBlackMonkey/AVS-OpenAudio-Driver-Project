@@ -83,11 +83,14 @@
     <ClCompile Include="avs_csaudio.c" />
     <ClCompile Include="avs_dsp_boot.c" />
     <ClCompile Include="avs_hdalink.c" />
+    <ClCompile Include="avs_hdaload.c" />
     <ClCompile Include="avs_hdastream.c" />
     <ClCompile Include="avs_ipc.c" />
     <ClCompile Include="avs_jack.c" />
     <ClCompile Include="avs_mailbox.c" />
     <ClCompile Include="avs_nhlt.c" />
+    <ClCompile Include="avs_platform.c" />
+    <ClCompile Include="avs_board.c" />
     <ClCompile Include="avs_port_win.c" />
     <ClCompile Include="mintopo.cpp" />
     <ClCompile Include="minwavert.cpp" />

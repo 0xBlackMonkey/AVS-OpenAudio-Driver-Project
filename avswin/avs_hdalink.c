@@ -38,6 +38,7 @@
 #define AZX_ML_INTERVAL             0x40u
 
 #define AZX_REG_ML_LCTL             0x04u
+#define AZX_REG_ML_MLCD             0x04u   // in the ML capability header: link count - 1
 #define AZX_ML_LCTL_CPA             (1u << 23)
 #define AZX_ML_LCTL_SPA             (1u << 16)
 
@@ -105,6 +106,20 @@ AvsHdaLinkPowerUp(
         AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
             "AVS: HDA link power-up -- ML capability not found in BAR0\n"));
         return STATUS_NOT_FOUND;
+    }
+
+    // Only links the controller has (upstream snd_hdac_ext_bus_get_ml_
+    // capabilities(): link_count = MLCD + 1) -- an index past the end would
+    // land in whatever register block follows. APL's SSP5 has no ML link.
+    {
+        ULONG linkCount = (READ_REGISTER_ULONG((PULONG)(mlcap + AZX_REG_ML_MLCD)) & 0xFFu) + 1;
+        if (LinkIndex >= linkCount)
+        {
+            AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+                "AVS: HDA link %lu not present (%lu link(s)) -- nothing to power up\n",
+                LinkIndex, linkCount));
+            return STATUS_NOT_FOUND;
+        }
     }
 
     PULONG lctlReg = (PULONG)(mlcap + AZX_ML_BASE +

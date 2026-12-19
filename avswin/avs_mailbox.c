@@ -38,7 +38,7 @@ AvsMailboxReadUplink(
     }
 
     ULONG readSize = (Size > AVS_MAILBOX_SIZE) ? AVS_MAILBOX_SIZE : Size;
-    PUCHAR mailbox = ctx->DspBar.Base.baseptr + AVS_UPLINK_MAILBOX_OFFSET;
+    PUCHAR mailbox = ctx->DspBar.Base.baseptr + AVS_UPLINK_MAILBOX_OFFSET(ctx);
 
     READ_REGISTER_BUFFER_UCHAR(mailbox, Buffer, readSize);
 
@@ -63,7 +63,7 @@ AvsMailboxWriteDownlink(
     }
 
     ULONG writeSize = (Size > AVS_MAILBOX_SIZE) ? AVS_MAILBOX_SIZE : Size;
-    PUCHAR mailbox = ctx->DspBar.Base.baseptr + AVS_DOWNLINK_MAILBOX_OFFSET;
+    PUCHAR mailbox = ctx->DspBar.Base.baseptr + AVS_DOWNLINK_MAILBOX_OFFSET(ctx);
 
     WRITE_REGISTER_BUFFER_UCHAR(mailbox, Buffer, writeSize);
 

@@ -8,18 +8,12 @@
 //  - avs_bridge_ipc_send(): the core's IPC requests go through our proven
 //    HIPC transport (avs_ipc.c), reply payload captured in the ISR.
 //  - AvsPortInit()/AvsPortShutdown(): everything after FW_READY. Which
-//    codecs exist, which SSP they sit on and which FE feeds which Windows
-//    endpoint is configuration (avswin.cfg); the rest comes from the
-//    topology files themselves:
-//
-//      Tplg0=max98927-tplg.bin      (in System32\drivers\avs, like avswin.cfg)
-//      Tplg0SspMask=0x1             (BIT(n) = SSPn, board wiring)
-//      Tplg1=da7219-tplg.bin
-//      Tplg1SspMask=0x2
-//      Endpoint0Fe=ssp0p_fe         Endpoint0Type=speaker
-//      Endpoint1Fe=ssp1p_fe         Endpoint1Type=headphones
-//      Endpoint2Fe="DMIC FE"        Endpoint2Type=mic
-//      DspVolumePercent=50          (0..100 of the topology control range)
+//    codecs exist, which SSP they sit on and which topology drives them is
+//    ctx->Board (avs_board.c: Linux table, NHLT or avswin.cfg Custom); the
+//    rest comes from the topology files themselves. Endpoint FEs follow
+//    from the SSPs (ssp%dp_fe / ssp%dc_fe, "DMIC FE").
+//      DspVolumePercent=100         (0..200 % of the topology control's max)
+//      MicVolumePercent=100
 //
 //  - AvsRtStream*(): one WaveRT render stream = one HDA host stream + one
 //    FE/BE path pair in the DSP, driven by KS state changes.
@@ -27,7 +21,7 @@
 #include "driver.h"
 #include <ntstrsafe.h>
 
-#define AVS_PORT_MAX_TPLG_FILES  4
+#define AVS_PORT_MAX_TPLG_FILES  3
 #define AVS_PORT_TPLG_MAX_SIZE   (256 * 1024)
 
 // ---------------------------------------------------------------- bridge IPC
@@ -82,40 +76,43 @@ avs_bridge_ipc_send(
 
 // ------------------------------------------------------------------- helpers
 
+// Topologies of the board picked at start (avs_board.c): speaker amp and
+// headset codec on their SSP (BIT(n) fills the topology's %d), DMIC on no SSP.
 static NTSTATUS
 AvsPortLoadTopologies(
     _In_ PAVS_DEVICE_CONTEXT ctx,
     _Out_ PULONG LinkMaskAll
     )
 {
+    const AVS_BOARD* b = &ctx->Board;
+    PCSTR names[AVS_PORT_MAX_TPLG_FILES];
+    ULONG masks[AVS_PORT_MAX_TPLG_FILES];
     ULONG loaded = 0;
 
     *LinkMaskAll = 0;
 
+    names[0] = (b->Speaker.Ssp < AVS_NHLT_MAX_SSP && b->Speaker.Tplg[0]) ? b->Speaker.Tplg : NULL;
+    masks[0] = names[0] != NULL ? (1u << b->Speaker.Ssp) : 0;
+    names[1] = (b->Headset.Ssp < AVS_NHLT_MAX_SSP && b->Headset.Tplg[0]) ? b->Headset.Tplg : NULL;
+    masks[1] = names[1] != NULL ? (1u << b->Headset.Ssp) : 0;
+    names[2] = b->Dmic ? "dmic-tplg.bin" : NULL;
+    masks[2] = 0;
+
     for (ULONG i = 0; i < AVS_PORT_MAX_TPLG_FILES; i++)
     {
-        CHAR key[24];
-        CHAR name[64];
+        PCSTR name = names[i];
+        ULONG mask = masks[i];
         WCHAR path[160];
         PVOID buf = NULL;
         ULONG size = 0;
 
-        RtlStringCbPrintfA(key, sizeof(key), "Tplg%lu", i);
-        if (!AvsConfigReadString(key, name, sizeof(name)))
+        if (name == NULL)
         {
             continue;
         }
-        RtlStringCbPrintfA(key, sizeof(key), "Tplg%luSspMask", i);
-        ULONG mask = AvsConfigReadUlong(key, 0);
 
-        // data directory first, then the old %SystemRoot% place
         RtlStringCbPrintfW(path, sizeof(path), AVS_DATA_DIR L"%S", name);
         NTSTATUS status = AvsReadFileToBuffer(path, AVS_PORT_TPLG_MAX_SIZE, &buf, &size);
-        if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND)
-        {
-            RtlStringCbPrintfW(path, sizeof(path), L"\\SystemRoot\\%S", name);
-            status = AvsReadFileToBuffer(path, AVS_PORT_TPLG_MAX_SIZE, &buf, &size);
-        }
         if (!NT_SUCCESS(status))
         {
             AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
@@ -157,6 +154,87 @@ AvsPortFreeTopologyBuffers(
     }
 }
 
+// "bits/ch,bits/ch,..." of @Fe's variants; with @Fe2 only bit depths both
+// templates have (the headset's playback and capture take one Bits).
+static VOID
+AvsPortFormatList(
+    _In_ PAVS_DEVICE_CONTEXT ctx,
+    _In_ PCSTR Fe,
+    _In_opt_ PCSTR Fe2,
+    _Out_writes_(Size) PCHAR Out,
+    _In_ SIZE_T Size
+    )
+{
+    struct avs_core_fmt v[16], v2[16];
+    int n = avs_core_fe_variants(ctx->PortCore, Fe, v, 16);
+    int n2 = Fe2 != NULL ? avs_core_fe_variants(ctx->PortCore, Fe2, v2, 16) : 0;
+
+    Out[0] = '\0';
+    for (int i = 0; i < n; i++)
+    {
+        CHAR item[16];
+        BOOLEAN ok = (Fe2 == NULL);
+
+        for (int j = 0; j < n2 && !ok; j++)
+        {
+            ok = (v2[j].valid_bits == v[i].valid_bits);
+        }
+        if (!ok)
+        {
+            continue;
+        }
+        RtlStringCbPrintfA(item, sizeof(item), "%s%u/%u", Out[0] ? "," : "",
+            v[i].valid_bits, v[i].channels);
+        RtlStringCbCatA(Out, Size, item);
+    }
+}
+
+// Board formats -> FE variants (avs_core_select_variant), after every
+// topology load: the list order is what endpoint discovery and each stream
+// open use. The variant lists are taken first, in the topology's order.
+static VOID
+AvsPortSelectFormats(
+    _In_ PAVS_DEVICE_CONTEXT ctx
+    )
+{
+    const AVS_BOARD* b = &ctx->Board;
+    CHAR fe[32], fe2[32];
+
+    ctx->PortSpkFormats[0] = ctx->PortHsFormats[0] = ctx->PortDmicFormats[0] = '\0';
+    if (b->Speaker.Ssp < AVS_NHLT_MAX_SSP)
+    {
+        RtlStringCbPrintfA(fe, sizeof(fe), "ssp%lup_fe", b->Speaker.Ssp);
+        AvsPortFormatList(ctx, fe, NULL, ctx->PortSpkFormats, sizeof(ctx->PortSpkFormats));
+    }
+    if (b->Headset.Ssp < AVS_NHLT_MAX_SSP)
+    {
+        RtlStringCbPrintfA(fe, sizeof(fe), "ssp%lup_fe", b->Headset.Ssp);
+        RtlStringCbPrintfA(fe2, sizeof(fe2), "ssp%luc_fe", b->Headset.Ssp);
+        AvsPortFormatList(ctx, fe, fe2, ctx->PortHsFormats, sizeof(ctx->PortHsFormats));
+    }
+    if (b->Dmic)
+    {
+        AvsPortFormatList(ctx, "DMIC FE", NULL, ctx->PortDmicFormats, sizeof(ctx->PortDmicFormats));
+    }
+
+    if (b->Speaker.Ssp < AVS_NHLT_MAX_SSP && b->Speaker.Bits)
+    {
+        RtlStringCbPrintfA(fe, sizeof(fe), "ssp%lup_fe", b->Speaker.Ssp);
+        avs_core_select_variant(ctx->PortCore, fe, b->Speaker.Bits, 0);
+    }
+    if (b->Headset.Ssp < AVS_NHLT_MAX_SSP && b->Headset.Bits)
+    {
+        RtlStringCbPrintfA(fe, sizeof(fe), "ssp%lup_fe", b->Headset.Ssp);
+        avs_core_select_variant(ctx->PortCore, fe, b->Headset.Bits, 0);
+        RtlStringCbPrintfA(fe, sizeof(fe), "ssp%luc_fe", b->Headset.Ssp);
+        avs_core_select_variant(ctx->PortCore, fe, b->Headset.Bits, 0);
+    }
+    if (b->Dmic && (b->DmicBits || b->DmicChannels))
+    {
+        avs_core_select_variant(ctx->PortCore, "DMIC FE", b->DmicBits, b->DmicChannels);
+    }
+}
+
 // ----------------------------------------------------------- core lifecycle
 
 // CoreLock held. DSP must have reported FW_READY.
@@ -189,31 +267,32 @@ AvsPortInit(
     if (!NT_SUCCESS(status))
     {
         AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-            "AVS: port -- no topology loaded (check Tplg0=... in avswin.cfg)\n"));
+            "AVS: port -- no topology loaded (board: %s)\n", ctx->Board.Source));
         AvsPortShutdown(ctx);
         return status;
     }
     ctx->PortLinkMask = linkMask;
 
-    // HDA multi-link power-up per SSP used by the topologies. Not verified
-    // against upstream (skl may not need it); everything is tested with it
-    // on. HdaLinkPowerUp=0 in avswin.cfg skips it.
-    if (AvsConfigReadUlong("HdaLinkPowerUp", 1) != 0)
+    // HDA multi-link power-up for every SSP the topologies use (links the
+    // controller doesn't have are skipped, e.g. APL SSP5).
+    for (ULONG ssp = 0; ssp < 8; ssp++)
     {
-        for (ULONG ssp = 0; ssp < 8; ssp++)
+        if (linkMask & (1u << ssp))
         {
-            if (linkMask & (1u << ssp))
-            {
-                AvsHdaLinkPowerUp(ctx, ssp);
-            }
+            AvsHdaLinkPowerUp(ctx, ssp);
         }
     }
 
+    AvsPortSelectFormats(ctx);
+
     // DSP-side gain, fixed. The Windows volume slider is applied in
-    // software by the audio engine on top of it.
-    avs_core_set_control_percent(ctx->PortCore, "DSP Volume", AvsConfigReadUlong("DspVolumePercent", 50));
+    // software by the audio engine on top of it. Not every topology has
+    // such a control (max98357a, da7219: none), avs-settings is told.
+    ctx->PortDspVolumeCtls = (ULONG)avs_core_set_control_percent(ctx->PortCore, "DSP Volume",
+        AvsConfigReadUlong("DspVolumePercent", 100));
     // DMIC gain: the topology's range ends at 0x7FFFFFFF (presumably 1.0).
-    avs_core_set_control_percent(ctx->PortCore, "DMIC Volume", AvsConfigReadUlong("MicVolumePercent", 100));
+    ctx->PortMicVolumeCtls = (ULONG)avs_core_set_control_percent(ctx->PortCore, "DMIC Volume",
+        AvsConfigReadUlong("MicVolumePercent", 100));
     return STATUS_SUCCESS;
 }
 
@@ -234,28 +313,6 @@ AvsPortShutdown(
 
 // ---------------------------------------------------------------- endpoints
 
-static ULONG
-AvsPortParseEpType(
-    _In_ PCSTR Text
-    )
-{
-    if (_stricmp(Text, "headsetmic") == 0 || _stricmp(Text, "headset-mic") == 0)
-    {
-        return AVS_EP_TYPE_HEADSET_MIC;
-    }
-    if (_stricmp(Text, "mic") == 0 || _stricmp(Text, "dmic") == 0 ||
-        _stricmp(Text, "microphone") == 0)
-    {
-        return AVS_EP_TYPE_MIC;
-    }
-    if (_stricmp(Text, "headphones") == 0 || _stricmp(Text, "headphone") == 0 ||
-        _stricmp(Text, "hp") == 0)
-    {
-        return AVS_EP_TYPE_HEADPHONE;
-    }
-    return AVS_EP_TYPE_SPEAKER;
-}
-
 static VOID
 AvsPortAddEndpoint(
     _In_ PAVS_DEVICE_CONTEXT ctx,
@@ -266,7 +323,6 @@ AvsPortAddEndpoint(
 {
     AVS_ENDPOINT* ep = &ctx->Endpoints[Index];
     struct avs_core_fmt fmt;
-    CHAR key[32];
     int ret;
 
     ret = avs_core_find_playback(ctx->PortCore, FeReq, ep->Info.FeName,
@@ -285,18 +341,13 @@ AvsPortAddEndpoint(
     ep->Info.ContainerBits = fmt.bits;
     ep->Info.ValidBits = fmt.valid_bits;
 
-    // CSAudio endpointType for start/stop broadcasts, enum from CoolStar's
-    // opengmaxcodec.h: DSP=0, Speaker=1, Headphone=2, MicArray=3, MicJack=4.
-    // opengmaxcodec only reacts to Speaker; da7219.sys doesn't listen to
-    // CSAudio at all (its jack reports go out over HID). Override with
-    // Endpoint<n>CsAudioType.
-    // Microphones: no broadcast unless configured (no codec driver here
-    // needs one; the DMIC sits in the PCH).
-    RtlStringCbPrintfA(key, sizeof(key), "Endpoint%luCsAudioType", Index);
-    ep->CsAudioType = AvsConfigReadUlong(key,
-        (Type == AVS_EP_TYPE_HEADPHONE) ? 2 :
-        (Type == AVS_EP_TYPE_SPEAKER) ? AvsConfigReadUlong("CSAudioEndpointTypeSpeaker", 1) :
-        AVS_CSAUDIO_NONE);
+    // CSAudio endpointType for start/stop broadcasts. The amp drivers
+    // (opengmaxcodec, max98357a) react to Speaker; da7219.sys doesn't
+    // listen to CSAudio (its jack reports go out over HID). Microphones:
+    // none (the DMIC sits in the PCH).
+    ep->CsAudioType = (Type == AVS_EP_TYPE_HEADPHONE) ? AVS_CSAUDIO_TYPE_HEADPHONE :
+                      (Type == AVS_EP_TYPE_SPEAKER) ? AVS_CSAUDIO_TYPE_SPEAKER :
+                      AVS_CSAUDIO_NONE;
     ep->Valid = TRUE;
 
     AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
@@ -310,15 +361,17 @@ AvsPortAddEndpoint(
         ep->CsAudioType));
 }
 
-// CoreLock held, core up. Endpoint<n>Fe / Endpoint<n>Type in avswin.cfg;
-// with none configured: one speaker endpoint on PlaybackFe (or the first
-// "*p_fe" template), as the test-tone build did.
+// CoreLock held, core up. Fixed slots, FE names from the board's SSPs
+// (the topologies' ssp%dp_fe / ssp%dc_fe after substitution):
+//   0 speakers ssp<amp>p_fe, 1 headphones ssp<hs>p_fe,
+//   2 built-in mics "DMIC FE", 3 headset mic ssp<hs>c_fe.
 VOID
 AvsPortDiscoverEndpoints(
     _In_ PAVS_DEVICE_CONTEXT ctx
     )
 {
-    BOOLEAN any = FALSE;
+    const AVS_BOARD* b = &ctx->Board;
+    CHAR fe[32];
 
     RtlZeroMemory(ctx->Endpoints, sizeof(ctx->Endpoints));
     if (ctx->PortCore == NULL)
@@ -326,36 +379,24 @@ AvsPortDiscoverEndpoints(
         return;
     }
 
-    for (ULONG i = 0; i < AVS_MAX_ENDPOINTS; i++)
+    if (b->Speaker.Ssp < AVS_NHLT_MAX_SSP)
     {
-        CHAR key[32];
-        CHAR fe[64];
-        CHAR type[16];
-
-        RtlStringCbPrintfA(key, sizeof(key), "Endpoint%luFe", i);
-        if (!AvsConfigReadString(key, fe, sizeof(fe)))
-        {
-            continue;
-        }
-        any = TRUE;
-        RtlStringCbPrintfA(key, sizeof(key), "Endpoint%luType", i);
-        if (!AvsConfigReadString(key, type, sizeof(type)))
-        {
-            type[0] = 's';
-            type[1] = '\0';
-        }
-        AvsPortAddEndpoint(ctx, i, fe, AvsPortParseEpType(type));
-    }
-
-    if (!any)
-    {
-        CHAR fe[64];
-
-        if (!AvsConfigReadString("PlaybackFe", fe, sizeof(fe)))
-        {
-            fe[0] = '\0';
-        }
+        RtlStringCbPrintfA(fe, sizeof(fe), "ssp%lup_fe", b->Speaker.Ssp);
         AvsPortAddEndpoint(ctx, 0, fe, AVS_EP_TYPE_SPEAKER);
+    }
+    if (b->Headset.Ssp < AVS_NHLT_MAX_SSP)
+    {
+        RtlStringCbPrintfA(fe, sizeof(fe), "ssp%lup_fe", b->Headset.Ssp);
+        AvsPortAddEndpoint(ctx, 1, fe, AVS_EP_TYPE_HEADPHONE);
+    }
+    if (b->Dmic)
+    {
+        AvsPortAddEndpoint(ctx, 2, "DMIC FE", AVS_EP_TYPE_MIC);
+    }
+    if (b->Headset.Ssp < AVS_NHLT_MAX_SSP)
+    {
+        RtlStringCbPrintfA(fe, sizeof(fe), "ssp%luc_fe", b->Headset.Ssp);
+        AvsPortAddEndpoint(ctx, 3, fe, AVS_EP_TYPE_HEADSET_MIC);
     }
 }
 
@@ -709,67 +750,3 @@ AvsPortResumeStreams(
     }
 }
 
-// -------------------------------------------------------- boot beep (diag)
-
-// BootBeepMs=N (default 0 = off): after start, play a 440 Hz sine on
-// endpoint BootBeepEndpoint for N ms through exactly the same stream path
-// WaveRT uses, with a register dump and position probe. Separates "DSP
-// path broken" from "Windows/WaveRT layer broken". CoreLock held.
-VOID
-AvsPortBootBeep(
-    _In_ PAVS_DEVICE_CONTEXT ctx
-    )
-{
-    ULONG ms = AvsConfigReadUlong("BootBeepMs", 0);
-    ULONG epIndex = AvsConfigReadUlong("BootBeepEndpoint", 0);
-    const ULONG size = 6 * PAGE_SIZE;       // 24576: 2 frags x 12288 (multiple of 128 and of any frame size)
-    PHYSICAL_ADDRESS low, high, boundary;
-    AVS_RT_STREAM s;
-    PVOID buf;
-
-    if (ms == 0 || epIndex >= AVS_MAX_ENDPOINTS || !ctx->Endpoints[epIndex].Valid ||
-        ctx->Endpoints[epIndex].Info.Capture)
-    {
-        return;
-    }
-
-    low.QuadPart = 0;
-    high.QuadPart = 0xFFFFFFFFULL;
-    boundary.QuadPart = 0;
-    buf = MmAllocateContiguousMemorySpecifyCache(size, low, high, boundary, MmNonCached);
-    if (buf == NULL)
-    {
-        return;
-    }
-    AvsFillTestTone((PUCHAR)buf, size, ctx->Endpoints[epIndex].Info.Rate,
-        ctx->Endpoints[epIndex].Info.ContainerBits, ctx->Endpoints[epIndex].Info.Channels);
-    KeMemoryBarrier();
-
-    RtlZeroMemory(&s, sizeof(s));
-    s.Ctx = ctx;
-    s.Endpoint = epIndex;
-    s.BufPa = MmGetPhysicalAddress(buf);
-    s.BufSize = size;
-
-    AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-        "AVS: boot beep on endpoint %lu for %lu ms\n", epIndex, ms));
-
-    if (NT_SUCCESS(AvsRtHwOpen(&s)))
-    {
-        if (NT_SUCCESS(AvsRtHwStart(&s)))
-        {
-            LARGE_INTEGER delay;
-
-            AvsHostStreamProbePosition(ctx, &s.Host, "boot beep");   // ~500 ms
-            if (ms > 500)
-            {
-                delay.QuadPart = -((LONGLONG)(ms - 500) * 10000);
-                KeDelayExecutionThread(KernelMode, FALSE, &delay);
-            }
-            AvsRtHwStop(&s);
-        }
-        AvsRtHwClose(&s);
-    }
-
-    MmFreeContiguousMemorySpecifyCache(buf, size, MmNonCached);
-}

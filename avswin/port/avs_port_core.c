@@ -373,15 +373,82 @@ int avs_core_set_control_percent(struct avs_core *core, const char *name_part,
 	return n;
 }
 
-int avs_core_set_volume_percent(struct avs_core *core, unsigned int percent)
+/* The FE template's variants in list order (the first is the default):
+ * 48 kHz ones only if there are any, equal formats once. Returns the count
+ * written to @out (at most @max), -ENOENT without such a template. */
+int avs_core_fe_variants(struct avs_core *core, const char *fe_name,
+			 struct avs_core_fmt *out, int max)
 {
-	int i, n = 0;
+	struct avs_tplg_path_template *t = avs_core_find_template(core, fe_name);
+	struct avs_tplg_path *p;
+	bool any48 = false;
+	int n = 0, i;
 
-	if (percent > 100)
-		percent = 100;
-	for (i = 0; i < core->num_tplgs; i++)
-		n += avs_port_tplg_set_controls_pct(core->tplgs[i], "Volume", percent);
+	if (!t)
+		return -ENOENT;
+	list_for_each_entry(p, &t->path_list, node)
+		if (p->fe_fmt && p->fe_fmt->sampling_freq == 48000)
+			any48 = true;
+
+	list_for_each_entry(p, &t->path_list, node) {
+		if (!p->fe_fmt || (any48 && p->fe_fmt->sampling_freq != 48000))
+			continue;
+		for (i = 0; i < n; i++)
+			if (out[i].valid_bits == p->fe_fmt->valid_bit_depth &&
+			    out[i].channels == p->fe_fmt->num_channels)
+				break;
+		if (i < n || n >= max)
+			continue;
+		out[n].rate = p->fe_fmt->sampling_freq;
+		out[n].channels = p->fe_fmt->num_channels;
+		out[n].bits = p->fe_fmt->bit_depth;
+		out[n].valid_bits = p->fe_fmt->valid_bit_depth;
+		n++;
+	}
 	return n;
+}
+
+/* Puts the FE template's variant (path) with @bits valid bits / @channels
+ * first in its list -- the one find_playback and stream_open use. 0 = any.
+ * 48 kHz variants are preferred. AVS-PORT: ALSA would pick the variant by
+ * hw_params per stream; Windows endpoints have one fixed format, chosen
+ * here once per topology load. */
+int avs_core_select_variant(struct avs_core *core, const char *fe_name,
+			    unsigned int bits, unsigned int channels)
+{
+	struct avs_tplg_path_template *t;
+	struct avs_tplg_path *p, *hit = NULL;
+
+	if (!bits && !channels)
+		return 0;
+	t = avs_core_find_template(core, fe_name);
+	if (!t)
+		return -ENOENT;
+
+	list_for_each_entry(p, &t->path_list, node) {
+		if (!p->fe_fmt)
+			continue;
+		if (bits && p->fe_fmt->valid_bit_depth != bits)
+			continue;
+		if (channels && p->fe_fmt->num_channels != channels)
+			continue;
+		if (!hit || (p->fe_fmt->sampling_freq == 48000 &&
+			     hit->fe_fmt->sampling_freq != 48000))
+			hit = p;
+	}
+	if (!hit) {
+		dev_err(core->adev.dev, "FE \"%s\": no variant with %u bit %u ch, keeping the first\n",
+			fe_name, bits, channels);
+		list_for_each_entry(p, &t->path_list, node)
+			if (p->fe_fmt)
+				dev_warn(core->adev.dev, "  variant: %u Hz %u/%u bit %u ch\n",
+					 p->fe_fmt->sampling_freq, p->fe_fmt->bit_depth,
+					 p->fe_fmt->valid_bit_depth, p->fe_fmt->num_channels);
+		return -ENOENT;
+	}
+	list_del(&hit->node);
+	list_add(&hit->node, &t->path_list);
+	return 0;
 }
 
 /* ---------------------------------------------------------- stream control */

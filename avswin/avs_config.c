@@ -3,10 +3,8 @@
 //
 // avs_config.c -- avswin.cfg reader + small file helpers.
 //
-// All driver data files live next to the DSP firmware:
-//   %SystemRoot%\System32\drivers\avs\  avswin.cfg, *-tplg.bin, dsp_basefw.bin
-// For older setups avswin.cfg and the topologies are still found in
-// %SystemRoot%\ (checked second).
+// All driver data files live in %SystemRoot%\System32\drivers\avs\:
+// avswin.cfg and *-tplg.bin there, the DSP firmware in skl\ or apl\.
 //
 // File format: one "Key=Value" per line; lines that don't match a key
 // exactly (comments starting with ';', blank lines) are ignored. Numbers
@@ -17,7 +15,6 @@
 
 #define AVS_CONFIG_MAX_FILE_SIZE   8192
 #define AVS_CONFIG_PATH            AVS_DATA_DIR L"avswin.cfg"
-#define AVS_CONFIG_PATH_OLD        L"\\SystemRoot\\avswin.cfg"
 #define AVS_FILE_POOL_TAG          'lfvA'
 
 NTSTATUS
@@ -94,20 +91,13 @@ AvsFreeFileBuffer(
     }
 }
 
-// avswin.cfg from the data directory, else from the old %SystemRoot% place.
 static NTSTATUS
 AvsReadConfigFile(
     _Out_ PVOID* Buffer,
     _Out_ PULONG Size
     )
 {
-    NTSTATUS status = AvsReadFileToBuffer(AVS_CONFIG_PATH, AVS_CONFIG_MAX_FILE_SIZE, Buffer, Size);
-
-    if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND)
-    {
-        status = AvsReadFileToBuffer(AVS_CONFIG_PATH_OLD, AVS_CONFIG_MAX_FILE_SIZE, Buffer, Size);
-    }
-    return status;
+    return AvsReadFileToBuffer(AVS_CONFIG_PATH, AVS_CONFIG_MAX_FILE_SIZE, Buffer, Size);
 }
 
 // Finds "Key=" at the start of a line; returns pointer to the value and its

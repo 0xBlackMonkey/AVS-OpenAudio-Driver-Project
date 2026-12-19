@@ -30,8 +30,9 @@
 // our own avs_regs.h; no GPL source reproduced.
 
 #include "driver.h"
+#include <ntstrsafe.h>
 
-#define AVS_FW_PATH AVS_DATA_DIR L"dsp_basefw.bin"
+#define AVS_FW_NAME     L"dsp_basefw.bin"
 
 typedef struct _CLDMA_BDL_ENTRY
 {
@@ -44,7 +45,8 @@ typedef struct _CLDMA_BDL_ENTRY
 // ---- Firmware file loading ------------------------------------------------
 
 static NTSTATUS
-AvsReadFirmwareFile(
+AvsReadFirmwareFromPath(
+    _In_ PCWSTR Path,
     _Out_ PVOID *Buffer,
     _Out_ PULONG Size
     )
@@ -61,7 +63,7 @@ AvsReadFirmwareFile(
     *Buffer = NULL;
     *Size = 0;
 
-    RtlInitUnicodeString(&fileName, AVS_FW_PATH);
+    RtlInitUnicodeString(&fileName, Path);
     InitializeObjectAttributes(&objAttr, &fileName,
         OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
 
@@ -126,7 +128,29 @@ AvsReadFirmwareFile(
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS
+// <AVS_DATA_DIR><plat>\dsp_basefw.bin, i.e. the layout of linux-firmware's
+// intel/avs/<plat>/dsp_basefw.bin: skl\ (Skylake + Kaby Lake, one image)
+// or apl\ (Apollo Lake). Topologies stay in <AVS_DATA_DIR> itself.
+NTSTATUS
+AvsReadFirmwareFile(
+    _In_ PAVS_DEVICE_CONTEXT ctx,
+    _Out_ PVOID *Buffer,
+    _Out_ PULONG Size
+    )
+{
+    WCHAR path[160];
+    NTSTATUS status;
+
+    status = RtlStringCbPrintfW(path, sizeof(path), L"%ws%ws%ws",
+        AVS_DATA_DIR, ctx->Plat->FwSubdir, AVS_FW_NAME);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+    return AvsReadFirmwareFromPath(path, Buffer, Size);
+}
+
+NTSTATUS
 AvsStripExtManifest(
     _In_ PVOID RawBuffer,
     _In_ ULONG RawSize,
@@ -246,7 +270,7 @@ AvsCldmaPrepare(
     }
     dspBar = ctx->DspBar.Base.baseptr;
 
-    status = AvsReadFirmwareFile(&rawBuffer, &rawSize);
+    status = AvsReadFirmwareFile(ctx, &rawBuffer, &rawSize);
     if (!NT_SUCCESS(status))
     {
         return status;
@@ -364,7 +388,7 @@ AvsCldmaTriggerAndWaitBasefw(
     // enable cycles, which don't necessarily force a real PCI D3->D0
     // transition) rather than genuine evidence our own transfer worked.
     {
-        ULONG preStatus = READ_REGISTER_ULONG((PULONG)(dspBar + AVS_FW_REG_STATUS));
+        ULONG preStatus = READ_REGISTER_ULONG((PULONG)(dspBar + AVS_FW_REG_STATUS(ctx)));
         AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
             "AVS: FW_STATUS BEFORE trigger = 0x%08X (0xF here would mean stale/leftover state)\n",
             preStatus));
@@ -414,7 +438,7 @@ AvsCldmaTriggerAndWaitBasefw(
     // ROM having entered the just-transferred base firmware.
     {
         ULONG elapsed = 0;
-        PULONG fwStatusReg = (PULONG)(dspBar + AVS_FW_REG_STATUS);
+        PULONG fwStatusReg = (PULONG)(dspBar + AVS_FW_REG_STATUS(ctx));
 
         for (;;)
         {
@@ -428,7 +452,7 @@ AvsCldmaTriggerAndWaitBasefw(
             }
             if (elapsed >= AVS_FW_INIT_TIMEOUT_US)
             {
-                ULONG fwError = READ_REGISTER_ULONG((PULONG)(dspBar + AVS_FW_REG_ERROR));
+                ULONG fwError = READ_REGISTER_ULONG((PULONG)(dspBar + AVS_FW_REG_ERROR(ctx)));
                 AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
                     "AVS: basefw entry timeout, FW_STATUS=0x%08X, FW_ERROR=0x%08X\n",
                     fwStatus, fwError));
