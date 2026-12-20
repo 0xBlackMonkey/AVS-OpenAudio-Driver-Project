@@ -757,8 +757,13 @@ static BOOL LoadApplied(void)
         g_applied[k] = g_defaults[k];
         if (have && TextGetUlong(&t, g_keys[k].Key, &v)) { g_applied[k] = ClampKey(k, v); inCfg[k] = TRUE; }
     }
-    // avswin.sys: jack detection defaults to on with DA7219 only
-    if (!inCfg[K_JACK]) g_applied[K_JACK] = (g_det.Have && _stricmp(g_det.Hs.Codec, "DLGS7219") != 0) ? 0 : 1;
+    // avswin.sys: jack detection defaults to on with the headset codecs whose
+    // driver reports the jack over HID (avs_jack.c AvsJackCodecs)
+    if (!inCfg[K_JACK]) {
+        const char* c = g_det.Hs.Codec;
+        BOOL hidJack = !_stricmp(c, "DLGS7219") || !_stricmp(c, "10508825") || !_stricmp(c, "10EC5663");
+        g_applied[K_JACK] = (g_det.Have && !hidJack) ? 0 : 1;
+    }
 
     ZeroMemory(&g_boardApplied, sizeof(g_boardApplied));
     if (have) {

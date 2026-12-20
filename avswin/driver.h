@@ -242,7 +242,8 @@ typedef struct _AVS_DEVICE_CONTEXT
     AVS_ENDPOINT Endpoints[AVS_MAX_ENDPOINTS];
     LIST_ENTRY  StreamList;             // AVS_RT_STREAM.Link, under CoreLock
 
-    // Headphone jack via da7219.sys's HID collection (avs_jack.c)
+    // Headphone jack via the headset codec driver's HID collection
+    // (da7219.sys, nau8825.sys, rt5663.sys -- avs_jack.c)
     FAST_MUTEX  JackLock;               // notify registrations + their calls
     AVS_JACK_NOTIFY JackNotify[AVS_MAX_ENDPOINTS];
     PVOID       JackNotifyCtx[AVS_MAX_ENDPOINTS];
@@ -254,8 +255,9 @@ typedef struct _AVS_DEVICE_CONTEXT
     PKTHREAD    JackThread;
     PIRP volatile JackIrp;              // the reader's own IRP (cancelled on stop)
     KSPIN_LOCK  JackIrpLock;            // JackIrp pointer vs. IoCancelIrp/IoFreeIrp
-    WCHAR       JackMatchId[48];        // e.g. VID_2DCF&PID_7219 (upper case)
+    WCHAR       JackMatchId[48];        // e.g. DLGS7219|VID_2DCF&PID_7219 (upper case)
     WCHAR       JackMatchCol[16];       // e.g. COL02 (upper case, may be empty)
+    USHORT      JackVid, JackPid;       // expected HID VID/PID, 0 = not checked
 
 } AVS_DEVICE_CONTEXT, *PAVS_DEVICE_CONTEXT;
 

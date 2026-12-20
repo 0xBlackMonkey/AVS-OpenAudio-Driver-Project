@@ -1,22 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (c) 2026 AVS OpenAudio Driver Project contributors
 //
-// avs_jack.c -- headphone jack presence from CoolStar's da7219.sys.
+// avs_jack.c -- headphone jack presence from CoolStar's headset codec
+// drivers: da7219.sys, nau8825.sys, rt5663.sys (github.com/coolstar/...).
 //
-// da7219.sys (github.com/coolstar/da7219) does the jack detection itself
-// (DA7219 AAD interrupt) and publishes the result on its own HID device,
-// VID 0x2DCF / PID 0x7219, vendor collection (usage page 0xFF00, usage 4):
+// Each does the jack detection itself and publishes the result on its own
+// HID device in the same way -- only VID/PID differ (hidcommon.h):
+//   DA7219  ACPI DLGS7219  VID 0x2DCF PID 0x7219
+//   NAU8825 ACPI 10508825  VID 0x1050 PID 0x8825
+//   RT5663  ACPI 10EC5663  VID 0x10EC PID 0x5663
+// Collection 1 is Consumer Control (media keys), collection 2 the vendor
+// collection (usage page 0xFF00, usage 4):
 //   input  report 2: { 0x02, CONTROL_CODE_JACK_TYPE=0x01, JackType }
 //                    JackType = SND_JACK_* bits: 0 unplugged,
 //                    1 headphone, 3 headset (headphone + mic)
 //   output report 2: { 0x02, any } -> it answers with the current JackType
-// (report descriptor in da7219.h, Da7219WriteReport() in da7219.c).
+// (report descriptor in <codec>.h, <Codec>WriteReport() in <codec>.c).
 //
 // The HID collections of a minidriver on an ACPI device are named after the
-// ACPI ID, not VID/PID: "\??\HID#DLGS7219&Col02#..." (DLGS7219 = the
-// DA7219's ACPI _HID, same ID Linux's da7219 driver matches). So we match
-// on the name (JackHidMatch, '|'-separated alternatives + JackHidCollection)
-// and then confirm VID/PID with IOCTL_HID_GET_COLLECTION_INFORMATION.
+// ACPI ID, not VID/PID: "\??\HID#DLGS7219&Col02#...". So we match on the
+// name -- by default the board's headset codec ID + its VID/PID, else
+// JackHidMatch ('|'-separated alternatives) + JackHidCollection -- and then
+// confirm VID/PID with IOCTL_HID_GET_COLLECTION_INFORMATION.
 //
 // We watch for that HID interface, open it from kernel mode, ask for the
 // current state once and then keep one read pending on our own IRP. Each
@@ -28,12 +33,22 @@
 
 #define AVS_JACK_POOL_TAG        'kJvA'
 
-#define AVS_DA7219_REPORTID      0x02   // REPORTID_SPECKEYS
-#define AVS_DA7219_JACK_TYPE     0x01   // CONTROL_CODE_JACK_TYPE
-#define AVS_DA7219_IN_LEN        3      // report id + 2 data bytes
-#define AVS_DA7219_OUT_LEN       2      // report id + 1 data byte
-#define AVS_DA7219_VID           0x2DCF // DA7219_VID / DA7219_PID in hidcommon.h
-#define AVS_DA7219_PID           0x7219
+#define AVS_JACK_REPORTID        0x02   // REPORTID_SPECKEYS
+#define AVS_JACK_TYPE            0x01   // CONTROL_CODE_JACK_TYPE
+#define AVS_JACK_IN_LEN          3      // report id + 2 data bytes
+#define AVS_JACK_OUT_LEN         2      // report id + 1 data byte
+
+// headset codecs whose CoolStar driver reports the jack this way
+static const struct
+{
+    PCSTR   Hid;
+    USHORT  Vid, Pid;
+} AvsJackCodecs[] =
+{
+    { "DLGS7219", 0x2DCF, 0x7219 },
+    { "10508825", 0x1050, 0x8825 },
+    { "10EC5663", 0x10EC, 0x5663 },
+};
 
 // hidclass.h: HID_BUFFER_CTL_CODE(106) = CTL_CODE(FILE_DEVICE_KEYBOARD, 106,
 // METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -157,7 +172,7 @@ AvsJackSetState(
     LONG old = InterlockedExchange(&ctx->JackState, Value);
 
     AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-        "AVS: jack -- %s%s (da7219 JackType 0x%X, was 0x%X)\n",
+        "AVS: jack -- %s%s (JackType 0x%X, was 0x%X)\n",
         Value != 0 ? "PLUGGED" : "unplugged",
         (Value & 2) ? ", headset with mic" : "", Value, old));
 
@@ -301,7 +316,7 @@ AvsJackReader(
     }
     dev = IoGetRelatedDeviceObject(file);
 
-    // Confirm it really is da7219.sys's HID device.
+    // Confirm it really is the codec driver's HID device.
     {
         AVS_HID_COLLECTION_INFORMATION info;
         KEVENT ev;
@@ -323,8 +338,8 @@ AvsJackReader(
             AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
                 "AVS: jack -- collection info 0x%X: VID %04X PID %04X ver %04X\n",
                 status, info.VendorID, info.ProductID, info.VersionNumber));
-            if (NT_SUCCESS(status) &&
-                (info.VendorID != AVS_DA7219_VID || info.ProductID != AVS_DA7219_PID))
+            if (NT_SUCCESS(status) && ctx->JackVid != 0 &&
+                (info.VendorID != ctx->JackVid || info.ProductID != ctx->JackPid))
             {
                 status = STATUS_DEVICE_CONFIGURATION_ERROR;
                 goto out;
@@ -341,8 +356,8 @@ AvsJackReader(
     }
     if (dev->Flags & DO_DIRECT_IO)
     {
-        mdlIn = IoAllocateMdl(buf, AVS_DA7219_IN_LEN, FALSE, FALSE, NULL);
-        mdlOut = IoAllocateMdl(buf + 8, AVS_DA7219_OUT_LEN, FALSE, FALSE, NULL);
+        mdlIn = IoAllocateMdl(buf, AVS_JACK_IN_LEN, FALSE, FALSE, NULL);
+        mdlOut = IoAllocateMdl(buf + 8, AVS_JACK_OUT_LEN, FALSE, FALSE, NULL);
         if (mdlIn == NULL || mdlOut == NULL)
         {
             status = STATUS_INSUFFICIENT_RESOURCES;
@@ -358,23 +373,23 @@ AvsJackReader(
     KeReleaseSpinLock(&ctx->JackIrpLock, irql);
 
     // Ask for the current state (headphones may be in since boot).
-    buf[8] = AVS_DA7219_REPORTID;
+    buf[8] = AVS_JACK_REPORTID;
     buf[9] = 0;
-    status = AvsJackIo(dev, file, irp, IRP_MJ_WRITE, buf + 8, AVS_DA7219_OUT_LEN, mdlOut, &done, &len);
+    status = AvsJackIo(dev, file, irp, IRP_MJ_WRITE, buf + 8, AVS_JACK_OUT_LEN, mdlOut, &done, &len);
     AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
         "AVS: jack -- HID open (dev flags 0x%X), state request: 0x%X\n", dev->Flags, status));
 
     while (!ctx->JackStopping)
     {
-        RtlZeroMemory(buf, AVS_DA7219_IN_LEN);
-        status = AvsJackIo(dev, file, irp, IRP_MJ_READ, buf, AVS_DA7219_IN_LEN, mdlIn, &done, &len);
+        RtlZeroMemory(buf, AVS_JACK_IN_LEN);
+        status = AvsJackIo(dev, file, irp, IRP_MJ_READ, buf, AVS_JACK_IN_LEN, mdlIn, &done, &len);
         if (!NT_SUCCESS(status))
         {
             AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
                 "AVS: jack -- read ended: 0x%X\n", status));
             break;
         }
-        if (len >= AVS_DA7219_IN_LEN && buf[0] == AVS_DA7219_REPORTID && buf[1] == AVS_DA7219_JACK_TYPE)
+        if (len >= AVS_JACK_IN_LEN && buf[0] == AVS_JACK_REPORTID && buf[1] == AVS_JACK_TYPE)
         {
             AvsJackSetState(ctx, buf[2]);
         }
@@ -438,7 +453,7 @@ AvsJackPnpCallback(
     }
 
     AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-        "AVS: jack -- da7219 HID interface: %wZ\n", n->SymbolicLinkName));
+        "AVS: jack -- codec HID interface: %wZ\n", n->SymbolicLinkName));
 
     if (InterlockedCompareExchange(&ctx->JackReaderRunning, 1, 0) != 0)
     {
@@ -513,17 +528,56 @@ AvsJackStart(
             anyHeadphone = TRUE;
         }
     }
-    // Jack state comes from da7219.sys's HID collection; other headset
-    // codecs have no such source here, so default off for them.
-    ULONG jackDefault = (_stricmp(ctx->Board.Headset.Codec, "DLGS7219") == 0) ? 1 : 0;
-    if (!anyHeadphone || ctx->JackEnabled || AvsConfigReadUlong("JackDetect", jackDefault) == 0)
+    // On by default for headset codecs whose driver reports the jack over
+    // HID (AvsJackCodecs); others have no such source here.
+    ULONG known = ARRAYSIZE(AvsJackCodecs);
+    for (ULONG i = 0; i < ARRAYSIZE(AvsJackCodecs); i++)
+    {
+        if (_stricmp(ctx->Board.Headset.Codec, AvsJackCodecs[i].Hid) == 0)
+        {
+            known = i;
+        }
+    }
+    if (!anyHeadphone || ctx->JackEnabled ||
+        AvsConfigReadUlong("JackDetect", known < ARRAYSIZE(AvsJackCodecs) ? 1 : 0) == 0)
     {
         return STATUS_SUCCESS;
     }
 
-    if (!AvsConfigReadString("JackHidMatch", text, sizeof(text)))
+    ctx->JackVid = ctx->JackPid = 0;
+    if (AvsConfigReadString("JackHidMatch", text, sizeof(text)))
     {
-        RtlStringCbCopyA(text, sizeof(text), "DLGS7219|VID_2DCF&PID_7219");
+        // hand-set: VID/PID checked only if it names a known codec
+        for (PCHAR p = text; *p; p++)
+        {
+            if (*p >= 'a' && *p <= 'z')
+            {
+                *p = (CHAR)(*p - 'a' + 'A');
+            }
+        }
+        for (ULONG i = 0; i < ARRAYSIZE(AvsJackCodecs) && ctx->JackVid == 0; i++)
+        {
+            if (strstr(text, AvsJackCodecs[i].Hid) != NULL)
+            {
+                ctx->JackVid = AvsJackCodecs[i].Vid;
+                ctx->JackPid = AvsJackCodecs[i].Pid;
+            }
+        }
+    }
+    else if (known < ARRAYSIZE(AvsJackCodecs))
+    {
+        ctx->JackVid = AvsJackCodecs[known].Vid;
+        ctx->JackPid = AvsJackCodecs[known].Pid;
+        RtlStringCbPrintfA(text, sizeof(text), "%s|VID_%04X&PID_%04X",
+            AvsJackCodecs[known].Hid, ctx->JackVid, ctx->JackPid);
+    }
+    else
+    {
+        text[0] = '\0';                // JackDetect=1 with an unknown codec and no match
+        AVS_KDPRINT((DPFLTR_IHVDRIVER_ID, DPFLTR_WARNING_LEVEL,
+            "AVS: jack -- headset codec %s has no known HID jack report, set JackHidMatch\n",
+            ctx->Board.Headset.Codec));
+        return STATUS_SUCCESS;
     }
     AvsAsciiToUpperW(text, ctx->JackMatchId, ARRAYSIZE(ctx->JackMatchId));
     if (!AvsConfigReadString("JackHidCollection", text, sizeof(text)))

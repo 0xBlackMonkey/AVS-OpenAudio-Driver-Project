@@ -42,7 +42,7 @@ Tested on Windows 10 and 11:
 avswin talks only to the DSP. The codec chips are configured by CoolStar's codec drivers:
 
 - avswin tells the codec drivers when an endpoint starts or stops, through the CSAudio callback;
-- it reads the headphone jack state from da7219.sys's HID collection.
+- it reads the headphone jack state from the headset codec driver's HID collection (da7219.sys, nau8825.sys, rt5663.sys report it the same way).
 
 ## Repository layout
 
@@ -87,7 +87,7 @@ You need four things.
    ```
 2. **CoolStar's drivers** for the bus and the codecs:
    - [sklhdaudbus](https://github.com/coolstar/sklhdaudbus): HD Audio bus, creates the ADSP device avswin attaches to;
-   - the codec drivers your board needs, e.g. [opengmaxcodec](https://github.com/coolstar/opengmaxcodec) (MAX98927), [max98357a](https://github.com/coolstar/max98357a) (MAX98357A) and [da7219](https://github.com/coolstar/da7219).
+   - the codec drivers your board needs: amplifiers [opengmaxcodec](https://github.com/coolstar/opengmaxcodec) (MAX98927, MAX98373), [max98357a](https://github.com/coolstar/max98357a), [ssm4567](https://github.com/coolstar/ssm4567); headset codecs [da7219](https://github.com/coolstar/da7219), [nau8825](https://github.com/coolstar/nau8825), [rt5663](https://github.com/coolstar/rt5663).
 
    Builds from their GitHub sources work, and so do CoolStar's signed builds. Do **not** install CoolStar's `csaudiosof4skl.sys`: it drives the same DSP device as avswin.
 3. **Data files** in `C:\Windows\System32\drivers\avs\`:
@@ -149,9 +149,9 @@ Format:
 | `DmicEnable`, `DmicBits`, `DmicChannels` | NHLT | Custom mode: built-in microphones and their format. |
 | `DspVolumePercent` | 100 | Fixed DSP gain, % of the topology's "DSP Volume" range, 0..200. Only topologies with that control have it (max98927, max98373, ssm4567). The Windows slider works in software on top of it. |
 | `MicVolumePercent` | 100 | Fixed DMIC gain, % of the "DMIC Volume" range. |
-| `JackDetect` | 1 with DA7219, else 0 | Read the jack state from the codec driver's HID collection (0 = headphones always shown). |
-| `JackHidMatch` | — | `\|`-separated IDs the HID interface name must contain (e.g. `DLGS7219\|VID_2DCF&PID_7219`). |
-| `JackHidCollection` | — | Top-level collection in the interface name (e.g. `COL02`). |
+| `JackDetect` | 1 with DA7219, NAU8825, RT5663; else 0 | Read the jack state from the headset codec driver's HID collection (0 = headphones always shown). |
+| `JackHidMatch` | from the codec | Override: `\|`-separated parts the HID interface name must contain (e.g. `DLGS7219\|VID_2DCF&PID_7219`). |
+| `JackHidCollection` | `COL02` | Override: top-level collection in the interface name. |
 | `HostStreamFrags` | 2 | BDL entries per cyclic DMA buffer. |
 | `DebugStreams` | 0 | Dump host-stream registers on every start. |
 | `IpcDumpPayloads` | 0 | Hex-dump every IPC message (noisy). |
@@ -201,7 +201,7 @@ On SKL, KBL and APL Chromebooks with known codecs, the default (Table) mode shou
 2. **Topologies**: put the `*-tplg.bin` files Linux loads for your machine into the `avs` folder.
 3. **Codec drivers**: whatever drives your codecs on Windows (CoolStar has several).
    - Amplifier drivers should react to CSAudio start/stop (endpoint type Speaker).
-   - Jack detection is read from a HID collection: `JackHidMatch/JackHidCollection`; HID input report ID 2 = `{0x02, 0x01, jack bits}`, as in da7219.sys.
+   - Jack detection is read from a HID collection: input report ID 2 = `{0x02, 0x01, jack bits}`, as in CoolStar's da7219.sys, nau8825.sys and rt5663.sys. Another driver doing the same: add it to `AvsJackCodecs` in `avs_jack.c`, or set `JackHidMatch/JackHidCollection`.
 4. **A codec the table doesn't know**: add it to `AvsCodecs` (and the platform table) in `avs_board.c`, or use Custom.
 
 ## Known limitations
@@ -218,7 +218,7 @@ On SKL, KBL and APL Chromebooks with known codecs, the default (Table) mode shou
 | This driver (all code unless stated otherwise) | GPL-2.0-only, see `LICENSE` |
 | `avswin/port/`: derived from Linux `sound/soc/intel/avs` | GPL-2.0-only |
 | `avswin/adsp.h`: interface header from CoolStar's sklhdaudbus | BSD-3-Clause (text in the file) |
-| CSAudio / da7219 HID protocol constants | facts taken from CoolStar's Apache-2.0 sources; no code copied |
+| CSAudio / codec-driver HID jack protocol constants | facts taken from CoolStar's Apache-2.0 sources; no code copied |
 | `third_party/opengmaxcodec-gain.patch` | a patch to CoolStar's Apache-2.0 opengmaxcodec ([opengmaxcodec-mod](https://github.com/0xBlackMonkey/opengmaxcodec-mod)); Apache-2.0 like the code it changes |
 | firmware, topologies | not included; see linux-firmware `WHENCE` |
 
